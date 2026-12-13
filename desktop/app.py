@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import deque
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 import webview
@@ -147,11 +148,16 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
         if proc.poll() is not None:
             tunnel.close()
             raise RuntimeError("SSH tunnel failed.\n" + tunnel.error_tail())
+        connection = HTTPConnection("127.0.0.1", local_port, timeout=0.3)
         try:
-            with socket.create_connection(("127.0.0.1", local_port), timeout=0.3):
+            connection.request("GET", "/healthz")
+            if connection.getresponse().status == 200:
                 return tunnel
-        except OSError:
-            time.sleep(0.15)
+        except (OSError, HTTPException):
+            pass
+        finally:
+            connection.close()
+        time.sleep(0.15)
     tunnel.close()
     raise RuntimeError("Timed out connecting to PBS over SSH. Verify the host, SSH key and controller service.\n" + tunnel.error_tail())
 

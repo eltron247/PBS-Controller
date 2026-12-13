@@ -93,7 +93,7 @@ function setStatus(data) {
     exitStatus(run || sys);
   $("log-path").textContent = data.log_path;
   $("start").disabled = running || status === "starting" || (run && ["starting", "stopping"].includes(run.status));
-  $("stop").disabled = !running;
+  $("stop").disabled = !(running || sys.job_pending) || (run && run.status === "stopping");
   $("download").disabled = false;
   $("footer-state").textContent = sys.sub_state + " / " + (sys.result || "unknown");
 }

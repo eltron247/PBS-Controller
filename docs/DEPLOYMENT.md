@@ -54,7 +54,7 @@ ssh -N -T -L 8765:127.0.0.1:8765 pbs-tunnel@pbs
 
 Open `http://127.0.0.1:8765`. For phones or permanent LAN use, put an authenticated HTTPS reverse proxy in front of loopback. Do not expose an unencrypted bearer-token API to the LAN/WAN.
 
-While the desktop window is open, SSH stderr is drained into a bounded memory tail. If SSH exits, the launcher retries on the same local port with 1–30 second backoff. The UI's polling reconnects when SSH and the controller return. Closing the window stops supervision and SSH, leaving the backup running.
+The desktop opens after the controller's HTTP health endpoint responds through SSH. While the window is open, SSH stderr is drained into a bounded memory tail. If SSH exits, the launcher retries on the same local port with 1–30 second backoff. The UI's polling reconnects when SSH and the controller return. Closing the window stops supervision and SSH, leaving the backup running.
 
 ## Tunnel-only SSH account
 
@@ -85,4 +85,4 @@ Use directory mode 0700 for `.ssh`, file mode 0600 for `authorized_keys`, and ac
 - If configuring logrotate, ensure the new log file is readable by group `pbs-controller` (`create 0640 root pbs-controller`). Verify rotation behavior with a test run.
 - To disable GUI without changing the backup script: `systemctl disable --now pbs-controller.service`.
 
-History is refreshed once per second while the controller is running, without requiring a browser. Rows track invocation identity/start time and use systemd's exit timestamp for completion. A start that never activates within 60 seconds is failed as "Unit did not start". If a later manual invocation replaces the tracked metadata during a controller outage or observation gap, history records an unavailable outcome with no guessed finish time/exit code. Avoid concurrent manual and controller start requests; history cannot reconstruct every invocation from systemd's latest-only metadata. Signals and exit codes are distinct in both status and history.
+The controller checks unfinished history once per second, without requiring a browser. Rows track invocation identity/start time and use systemd's exit timestamp for completion. A start with no observed activation or pending systemd job fails after its grace period, initially 60 seconds. If a later manual invocation replaces the tracked metadata during a controller outage or observation gap, history records an unavailable outcome. Use one start path at a time because systemd exposes only its latest invocation. Signals and exit codes are distinct in both status and history.

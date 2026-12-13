@@ -17,6 +17,7 @@ SYSTEMCTL = "/usr/bin/systemctl"
 MAX_LOG_CHUNK = 65536
 INITIAL_TAIL = 131072
 ACTIVE_STATES = {"active", "activating", "deactivating"}
+PENDING_RUN_STATUSES = {"starting", "running", "stopping"}
 START_GRACE_SECONDS = 60
 
 
@@ -77,7 +78,10 @@ class Controller:
                 message TEXT
             )""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
-            for name, kind in (("invocation_id", "TEXT"), ("invocation_started", "REAL"), ("signal", "INTEGER")):
+            for name, kind in (
+                ("invocation_id", "TEXT"), ("invocation_started", "REAL"), ("signal", "INTEGER"),
+                ("start_deadline", "REAL"), ("stop_requested", "REAL"),
+            ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {name} {kind}")
 
@@ -96,7 +100,10 @@ class Controller:
     def _update(self, run_id: int, **fields: Any) -> None:
         if not fields:
             return
-        allowed = {"status", "finished", "exit_code", "message", "invocation_id", "invocation_started", "signal"}
+        allowed = {
+            "status", "finished", "exit_code", "message", "invocation_id", "invocation_started",
+            "signal", "start_deadline", "stop_requested",
+        }
         if set(fields) - allowed:
             raise ValueError("Invalid history update")
         columns = ", ".join(f"{key} = ?" for key in fields)
@@ -122,7 +129,7 @@ class Controller:
         keys = (
             "LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode,"
             "InvocationID,ExecMainStartTimestamp,ExecMainExitTimestamp,"
-            "ExecMainStartTimestampMonotonic,MainPID"
+            "ExecMainStartTimestampMonotonic,MainPID,Job"
         )
         output = self._command(
             [self.systemctl, "show", "--no-pager", "--timestamp=us+utc", f"--property={keys}", self.unit]
@@ -138,6 +145,9 @@ class Controller:
         except ValueError:
             main_status, main_code = -1, 0
         killed_signal = main_status if main_code in {2, 3} and main_status > 0 else None
+        invocation_id = props.get("InvocationID")
+        if invocation_id == "0" * 32:
+            invocation_id = None
         try:
             start_microseconds = int(props.get("ExecMainStartTimestampMonotonic", "0"))
         except ValueError:
@@ -155,24 +165,31 @@ class Controller:
             "signal": killed_signal,
             "signal_name": signal_name(killed_signal),
             "running": running,
+            "job_pending": bool(props.get("Job")),
             "elapsed_seconds": elapsed,
             "main_pid": int(props.get("MainPID", "0") or "0"),
-            "invocation_id": props.get("InvocationID") or None,
+            "invocation_id": invocation_id or None,
             "started_at": systemd_timestamp(props.get("ExecMainStartTimestamp", "")),
             "finished_at": systemd_timestamp(props.get("ExecMainExitTimestamp", "")),
         }
 
-    def _reconcile(self, state: dict[str, Any]) -> dict[str, Any] | None:
-        last = self._last()
-        if not last or last["status"] not in {"starting", "running", "stopping"}:
+    def _reconcile(self, state: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not last or last["status"] not in PENDING_RUN_STATUSES:
             return last
         started = state["started_at"]
         if last["invocation_started"] is None:
             # A previous invocation's retained success is never evidence of this start.
-            if started is None or not last["started"] <= started <= last["started"] + START_GRACE_SECONDS:
-                if time.time() >= last["started"] + START_GRACE_SECONDS:
-                    self._update(last["id"], status="failed", finished=last["started"] + START_GRACE_SECONDS,
-                                 message="Unit did not start")
+            deadline = last["start_deadline"] or last["started"] + START_GRACE_SECONDS
+            if started is None or not last["started"] <= started <= deadline:
+                now = time.time()
+                if state["job_pending"]:
+                    # Keep waiting while systemd is still processing the job.
+                    if now + START_GRACE_SECONDS / 2 >= deadline:
+                        self._update(last["id"], start_deadline=now + START_GRACE_SECONDS)
+                elif last["status"] == "stopping" and not state["running"]:
+                    self._update(last["id"], status="interrupted")
+                elif now >= deadline:
+                    self._update(last["id"], status="failed", finished=deadline, message="Unit did not start")
                 return self._last()
             self._update(last["id"], invocation_id=state["invocation_id"], invocation_started=started)
             last = self._last()
@@ -195,7 +212,10 @@ class Controller:
         finished = state["finished_at"]
         if finished is not None and finished < started:
             finished = None
-        if last["status"] == "stopping":
+        stop_requested = last["stop_requested"]
+        if last["status"] == "stopping" and (
+            stop_requested is None or finished is None or finished >= stop_requested
+        ):
             outcome = "interrupted"
         elif (
             state["result"] == "success"
@@ -233,11 +253,11 @@ class Controller:
     def status(self) -> dict[str, Any]:
         with self._lock:
             state = self._unit_state()
-            last = self._reconcile(state)
+            last = self._reconcile(state, self._last())
             display = "running" if state["running"] else (
                 "failed" if state["active_state"] == "failed" else "idle"
             )
-            if not state["running"] and last and last["status"] == "starting":
+            if not state["running"] and (state["job_pending"] or (last and last["status"] == "starting")):
                 display = "starting"
             return {
                 "state": display,
@@ -250,8 +270,8 @@ class Controller:
     def start(self) -> dict[str, Any]:
         with self._lock:
             state = self._unit_state()
-            last = self._reconcile(state)
-            if state["running"] or (last and last["status"] in {"starting", "running", "stopping"}):
+            last = self._reconcile(state, self._last())
+            if state["running"] or state["job_pending"] or (last and last["status"] in PENDING_RUN_STATUSES):
                 raise BusyError("A backup is already running or starting")
             log_offset, file_id = self._log_position()
             now = time.time()
@@ -275,27 +295,31 @@ class Controller:
     def stop(self) -> dict[str, str]:
         with self._lock:
             state = self._unit_state()
-            last = self._reconcile(state)
-            if not state["running"]:
+            last = self._reconcile(state, self._last())
+            if not (state["running"] or state["job_pending"]):
                 raise NotRunningError("No running backup to stop")
-            if last and last["status"] in {"starting", "running"}:
-                self._update(last["id"], status="stopping", message=None)
+            tracked = last and last["status"] in {"starting", "running"}
+            if tracked:
+                self._update(last["id"], status="stopping", stop_requested=time.time(), message=None)
             try:
                 self._command([self.sudo, "-n", self.systemctl, "stop", "--no-block", self.unit])
             except RuntimeError as exc:
-                if last and last["status"] in {"starting", "running"}:
-                    self._update(last["id"], status=last["status"], message=f"Stop request failed: {exc}")
+                if tracked:
+                    self._update(last["id"], status=last["status"], stop_requested=None,
+                                 message=f"Stop request failed: {exc}")
                 raise
             return {"status": "stopping"}
 
     def reconcile(self) -> None:
         """Refresh history independently of clients; never starts or stops a backup."""
         with self._lock:
-            self._reconcile(self._unit_state())
+            last = self._last()
+            if last and last["status"] in PENDING_RUN_STATUSES:
+                self._reconcile(self._unit_state(), last)
 
     def history(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:
-            self._reconcile(self._unit_state())
+            self._reconcile(self._unit_state(), self._last())
             with self._db() as db:
                 rows = db.execute(
                     "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (min(100, max(1, limit)),)

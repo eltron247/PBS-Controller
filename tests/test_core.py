@@ -28,6 +28,7 @@ class ControllerTests(unittest.TestCase):
         self.invocation_id = ""
         self.invocation_started = None
         self.finished = None
+        self.pending_job = ""
         self.main_code = 1
         self.auto_activate = True
         self.stop_error = None
@@ -48,6 +49,7 @@ class ControllerTests(unittest.TestCase):
                     f"ExecMainStartTimestamp={self.stamp(self.invocation_started)}\n"
                     f"ExecMainExitTimestamp={self.stamp(self.finished)}\n"
                     f"ExecMainStartTimestampMonotonic={1000000 if self.started else 0}\n"
+                    f"Job={self.pending_job}\n"
                     "MainPID=0\n"
                 )
                 return subprocess.CompletedProcess(argv, 0, stdout=output)
@@ -65,10 +67,12 @@ class ControllerTests(unittest.TestCase):
                 if self.stop_error:
                     raise RuntimeError(self.stop_error)
                 self.active = "inactive"
-                self.result = "success"
-                self.main_code = 2
-                self.exit_code = 15
-                self.finished = self.now + 5.125
+                self.pending_job = ""
+                if self.invocation_started is not None:
+                    self.result = "success"
+                    self.main_code = 2
+                    self.exit_code = 15
+                    self.finished = self.now + 5.125
             return subprocess.CompletedProcess(argv, 0, stdout="")
 
         self.controller._command = command
@@ -105,6 +109,35 @@ class ControllerTests(unittest.TestCase):
         run = self.controller.status()["run"]
         self.assertEqual(run["status"], "running")
         self.assertIn("Stop request failed: sudo denied", run["message"])
+        self.assertIsNone(run["finished_at"])
+
+    def test_stop_preserves_exit_that_already_happened(self):
+        self.controller.start()
+        self.now += 10
+        command = self.controller._command
+
+        def finish_before_stop(argv):
+            if "stop" in argv:
+                self.active = "inactive"
+                self.finished = self.now - 0.125
+                return subprocess.CompletedProcess(argv, 0, stdout="")
+            return command(argv)
+
+        self.controller._command = finish_before_stop
+        self.controller.stop()
+        run = self.controller.status()["run"]
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["finished_at"], iso(self.finished))
+
+    def test_stop_before_execution_cancels_queued_start(self):
+        self.auto_activate = False
+        self.controller.start()
+        self.pending_job = "42"
+        self.assertTrue(self.controller.status()["systemd"]["job_pending"])
+        self.controller.stop()
+        run = self.controller.status()["run"]
+        self.assertEqual(run["status"], "interrupted")
+        self.assertIsNone(run["exit_code"])
         self.assertIsNone(run["finished_at"])
 
     def test_never_activated_fails_after_grace(self):
@@ -144,6 +177,32 @@ class ControllerTests(unittest.TestCase):
         run = self.controller.status()["run"]
         self.assertEqual(run["status"], "running")
         self.assertEqual(run["invocation_id"], "delayed")
+
+    def test_pending_job_extends_grace_across_a_controller_restart(self):
+        self.auto_activate = False
+        self.controller.start()
+        self.pending_job = "42"
+        self.now += START_GRACE_SECONDS - 1
+        self.controller.reconcile()
+
+        restarted = Controller(log_path=str(self.log), db_path=str(self.controller.db_path))
+        restarted._command = self.controller._command
+        self.now += 15
+        self.active = "inactive"
+        self.pending_job = ""
+        self.invocation_id = "delayed"
+        self.invocation_started = self.now - 1
+        self.finished = self.now
+        run = restarted.status()["run"]
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["invocation_id"], "delayed")
+
+    def test_already_queued_manual_start_is_busy(self):
+        self.pending_job = "42"
+        self.assertEqual(self.controller.status()["state"], "starting")
+        with self.assertRaises(BusyError):
+            self.controller.start()
+        self.assertIsNone(self.controller._last())
 
     def test_signal_death_reports_signal_not_exit_code(self):
         for code in (2, 3):
@@ -195,7 +254,7 @@ class ControllerTests(unittest.TestCase):
         self.controller.start()
         self.controller.status()
         self.active = "inactive"
-        self.invocation_id = ""
+        self.invocation_id = "0" * 32
         self.finished = self.now + 5
         self.assertEqual(self.controller.status()["run"]["status"], "completed")
 
@@ -236,6 +295,9 @@ class ControllerTests(unittest.TestCase):
         self.finished = self.now + 5
         self.controller.reconcile()
         self.assertEqual(self.controller._last()["status"], "completed")
+        self.calls.clear()
+        self.controller.reconcile()
+        self.assertEqual(self.calls, [])
 
     def test_start_command_failure_records_error(self):
         self.start_error = "start denied"

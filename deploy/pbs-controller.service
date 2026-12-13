@@ -2,6 +2,9 @@
 Description=PBS Controller API and web interface
 Wants=network-online.target
 After=network-online.target
+# Retain the backup's exit metadata while the controller is active.
+# Ordering alone does not start the backup.
+After=pbs-truenas-backup.service
 
 [Service]
 Type=exec

@@ -3,7 +3,7 @@ import io
 import subprocess
 import sys
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 with patch.dict(sys.modules, {"webview": Mock()}):
     from desktop import app as desktop
@@ -26,14 +26,36 @@ class DesktopTests(unittest.TestCase):
     def test_ssh_destination_is_after_option_terminator(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"")))
         proc.poll.return_value = None
+        connection = Mock()
+        connection.getresponse.return_value = Mock(status=200)
         with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc) as popen, \
-                patch.object(desktop.socket, "create_connection", return_value=MagicMock()):
+                patch.object(desktop, "HTTPConnection", return_value=connection):
             tunnel = desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
         self.addCleanup(tunnel.close)
         args = popen.call_args.args[0]
         self.assertEqual(args[-2:], ["--", "pbs-tunnel@pbs"])
         self.assertIn("127.0.0.1:12345:127.0.0.1:8765", args)
+
+    def test_waits_for_controller_health_through_ssh(self):
+        proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"")))
+        proc.poll.return_value = None
+        connection = Mock()
+        connection.getresponse.side_effect = [
+            desktop.HTTPException("Forwarding target closed the connection"),
+            Mock(status=503),
+            Mock(status=200),
+        ]
+        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+                patch.object(desktop.subprocess, "Popen", return_value=proc), \
+                patch.object(desktop, "HTTPConnection", return_value=connection) as connect, \
+                patch.object(desktop.time, "sleep"):
+            tunnel = desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
+        self.addCleanup(tunnel.close)
+        connect.assert_called_with("127.0.0.1", 12345, timeout=0.3)
+        connection.request.assert_called_with("GET", "/healthz")
+        self.assertEqual(connection.request.call_count, 3)
+        self.assertEqual(connection.close.call_count, 3)
 
     def test_startup_failure_includes_drained_stderr_tail(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"host key verification failed")))
