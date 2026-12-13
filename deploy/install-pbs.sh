@@ -55,31 +55,48 @@ fi
 chown root:pbs-controller "$ENV_DIR/controller.env"
 chmod 0640 "$ENV_DIR/controller.env"
 
-cp -a "$SRC/controller" "$SRC/web" "$APP/"
+# Prepare and validate the replacement before removing any deployed code.
+staging="$(mktemp -d "$APP/.install.XXXXXXXX")"
+trap 'rm -rf -- "$staging"' EXIT
+for tree in controller web; do
+  install -d -m 0755 -o root -g root "$staging/$tree"
+  find "$SRC/$tree" -mindepth 1 -type d -name __pycache__ -prune -o \
+    \( -type d -o -type f ! -name '*.pyc' ! -name '*.pyo' \) -print0 > "$staging/paths"
+  while IFS= read -r -d '' source; do
+    destination="$staging/$tree/${source#"$SRC/$tree/"}"
+    if [[ -d "$source" ]]; then
+      install -d -m 0755 -o root -g root "$destination"
+    else
+      install -m 0644 -o root -g root "$source" "$destination"
+    fi
+  done < "$staging/paths"
+done
+
+# Limit the unprivileged API to these exact two root commands. No shell wildcard.
+cat > "$staging/sudoers" <<'EOF'
+pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block pbs-truenas-backup.service, /usr/bin/systemctl stop --no-block pbs-truenas-backup.service
+EOF
+chmod 0440 "$staging/sudoers"
+visudo -cf "$staging/sudoers"
 python3 -m venv "$APP/venv"
 "$APP/venv/bin/pip" install --disable-pip-version-check -r "$SRC/server-requirements.txt"
 
+for tree in controller web; do
+  rm -rf -- "$APP/$tree"
+  mv -- "$staging/$tree" "$APP/$tree"
+done
 install -m 0644 "$SRC/deploy/pbs-controller.service" "$UNIT_DIR/pbs-controller.service"
 install -m 0644 "$SRC/deploy/pbs-truenas-backup.service" "$UNIT_DIR/pbs-truenas-backup.service"
-
-# Limit the unprivileged API to these exact two root commands. No shell wildcard.
-cat > "$SUDOERS" <<'EOF'
-pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block pbs-truenas-backup.service, /usr/bin/systemctl stop pbs-truenas-backup.service
-EOF
-chmod 0440 "$SUDOERS"
-if ! visudo -cf "$SUDOERS"; then
-  rm -f "$SUDOERS"
-  echo "Invalid sudoers configuration; removed file" >&2
-  exit 1
-fi
+install -m 0440 -o root -g root "$staging/sudoers" "$SUDOERS"
 
 systemctl daemon-reload
-systemctl enable --now pbs-controller.service
+systemctl enable pbs-controller.service
+systemctl restart pbs-controller.service
 echo
 echo "Installed. Controller listens only at http://127.0.0.1:8765 on PBS."
 echo "No backup has been started."
 echo "Check: systemctl status pbs-controller.service"
-echo "For web access from a workstation: ssh -N -L 8765:127.0.0.1:8765 root@pbs"
+echo "For web access from a workstation: ssh -N -T -L 8765:127.0.0.1:8765 pbs-tunnel@pbs"
 if [[ -z "${TOKEN:-}" ]]; then
   echo "To view the existing token as root: cat $ENV_DIR/controller.env"
 fi
