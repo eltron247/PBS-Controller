@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -38,34 +39,96 @@ def message(title: str, msg: str) -> None:
         print(title + ": " + msg, file=sys.stderr)
 
 
-def ask_config() -> dict:
+def ask_config(settings: dict | None = None, problem: str = "") -> dict:
     import tkinter as tk
-    from tkinter import simpledialog
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+
+    class ConnectionDialog(simpledialog.Dialog):
+        def body(self, frame):
+            self.inputs = {}
+            fields = (
+                ("host", "PBS hostname or IP"),
+                ("user", "SSH username"),
+                ("identity_file", "SSH private key (optional)"),
+                ("ssh_port", "SSH port"),
+                ("remote_port", "Controller port"),
+            )
+            if problem:
+                ttk.Label(frame, text=problem, wraplength=480, justify="left").grid(
+                    row=0, columnspan=3, sticky="w", padx=8, pady=(5, 10),
+                )
+            for row, (key, label) in enumerate(fields, start=1):
+                ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
+                entry = ttk.Entry(frame, width=36)
+                entry.insert(0, str((settings or DEFAULTS)[key]))
+                entry.grid(row=row, column=1, sticky="ew", padx=8, pady=4)
+                self.inputs[key] = entry
+                if key == "identity_file":
+                    ttk.Button(frame, text="Browse…", command=self.browse).grid(row=row, column=2, padx=(0, 8))
+            frame.columnconfigure(1, weight=1)
+            return self.inputs["host"]
+
+        def browse(self):
+            path = filedialog.askopenfilename(parent=self, title="Choose an SSH private key")
+            if path:
+                entry = self.inputs["identity_file"]
+                entry.delete(0, tk.END)
+                entry.insert(0, path)
+
+        def buttonbox(self):
+            buttons = ttk.Frame(self, padding=8)
+            ttk.Button(buttons, text="Connect", command=self.ok).pack(side="left", padx=4)
+            ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="left", padx=4)
+            self.bind("<Return>", self.ok)
+            self.bind("<Escape>", self.cancel)
+            buttons.pack()
+
+        def validate(self):
+            candidate = {key: entry.get().strip() for key, entry in self.inputs.items()}
+            try:
+                validate_config(candidate)
+                save_config(candidate)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("PBS Controller", str(exc), parent=self)
+                return False
+            self.result = candidate
+            return True
+
     root = tk.Tk()
     root.withdraw()
-    host = simpledialog.askstring("PBS Controller", "PBS SSH hostname or IP:", initialvalue="pbs", parent=root)
-    if not host:
+    try:
+        dialog = ConnectionDialog(root, "PBS Controller")
+    finally:
+        root.destroy()
+    if dialog.result is None:
         raise SystemExit(0)
-    user = simpledialog.askstring("PBS Controller", "SSH username:", initialvalue=DEFAULTS["user"], parent=root)
-    if not user:
-        raise SystemExit(0)
-    identity = simpledialog.askstring(
-        "PBS Controller", "Optional SSH private key path (leave blank to use SSH agent/default keys):",
-        initialvalue="", parent=root
-    )
-    root.destroy()
-    settings = {**DEFAULTS, "host": host.strip(), "user": user.strip(), "identity_file": (identity or "").strip()}
-    validate_config(settings)
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    return settings
+    return dialog.result
+
+
+def save_config(settings: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG.parent, delete=False) as file:
+            pending = Path(file.name)
+            json.dump(settings, file, indent=2)
+        pending.replace(CONFIG)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def load_config() -> dict:
-    if not CONFIG.exists():
+    try:
+        saved = json.loads(CONFIG.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("Invalid connection settings")
+        settings = {**DEFAULTS, **saved}
+        validate_config(settings)
+    except FileNotFoundError:
         return ask_config()
-    settings = {**DEFAULTS, **json.loads(CONFIG.read_text(encoding="utf-8"))}
-    validate_config(settings)
+    except (OSError, ValueError):
+        return ask_config(problem="The saved connection settings could not be read. Enter your connection details to continue.")
     return settings
 
 
@@ -74,11 +137,17 @@ def validate_config(settings: dict) -> None:
     if (not isinstance(host, str) or not isinstance(user, str) or not host or not user
             or host.startswith("-") or user.startswith("-")
             or "@" in host + user or any(c.isspace() or ord(c) < 32 or c == "\x7f" for c in host + user)):
-        raise ValueError("Invalid host or user in " + str(CONFIG))
+        raise ValueError("Enter a valid PBS hostname or IP and SSH username.")
+    if not isinstance(settings.get("identity_file", ""), str):
+        raise ValueError("Enter a path to your SSH private key or leave it blank.")
     for port_name in ("ssh_port", "remote_port"):
-        port = int(settings[port_name])
+        label = "SSH port" if port_name == "ssh_port" else "Controller port"
+        try:
+            port = int(str(settings[port_name]))
+        except ValueError:
+            raise ValueError(f"{label} must be a number between 1 and 65535.") from None
         if port < 1 or port > 65535:
-            raise ValueError("Invalid " + port_name + " in " + str(CONFIG))
+            raise ValueError(f"{label} must be between 1 and 65535.")
         settings[port_name] = port
 
 
@@ -127,6 +196,7 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
     dest = settings["user"] + "@" + settings["host"]
     args = [
         ssh, "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-p", str(settings["ssh_port"]),
@@ -147,7 +217,15 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
             break
         if proc.poll() is not None:
             tunnel.close()
-            raise RuntimeError("SSH tunnel failed.\n" + tunnel.error_tail())
+            detail = tunnel.error_tail()
+            if any(warning in detail for warning in (
+                "REMOTE HOST IDENTIFICATION HAS CHANGED", "POSSIBLE DNS SPOOFING", "REVOKED HOST KEY",
+            )):
+                raise RuntimeError(
+                    "The server's SSH identity no longer matches the trusted key. "
+                    "Ask the PBS administrator to check the server identity, or select a different server."
+                )
+            raise RuntimeError("SSH could not connect. Check the address, username and private key.\n\n" + detail)
         connection = HTTPConnection("127.0.0.1", local_port, timeout=0.3)
         try:
             connection.request("GET", "/healthz")
@@ -159,7 +237,8 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
             connection.close()
         time.sleep(0.15)
     tunnel.close()
-    raise RuntimeError("Timed out connecting to PBS over SSH. Verify the host, SSH key and controller service.\n" + tunnel.error_tail())
+    raise RuntimeError("The PBS Controller service did not respond through SSH. "
+                       "Check that the service is running and the controller port is correct.\n\n" + tunnel.error_tail())
 
 
 class TunnelSupervisor:
@@ -199,21 +278,87 @@ class TunnelSupervisor:
         self.worker.join()
 
 
+def remember_token(window, url: str, settings: dict) -> None:
+    from win32ctypes.pywin32 import pywintypes, win32cred
+
+    target = (f"PBS Controller:{settings['user']}@{settings['host'].casefold()}:"
+              f"{settings['ssh_port']}/{settings['remote_port']}")
+    credential_type = win32cred.CRED_TYPE_GENERIC
+    try:
+        stored = win32cred.CredRead(target, credential_type)
+        saved = stored["CredentialBlob"].decode("utf-16-le") if stored else ""
+    except (pywintypes.error, UnicodeDecodeError):
+        saved = ""
+
+    def save_controller_token(token: str) -> bool:
+        if (window.get_current_url() not in (url, url + "/") or not isinstance(token, str)
+                or not 32 <= len(token) <= 1024 or not token.isascii() or not token.isprintable()):
+            return False
+        try:
+            win32cred.CredWrite({
+                "Type": credential_type,
+                "TargetName": target,
+                "UserName": settings["user"],
+                "CredentialBlob": token,
+                "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
+            })
+        except pywintypes.error:
+            return False
+        return True
+
+    def attach_to_dashboard() -> None:
+        if window.get_current_url() not in (url, url + "/"):
+            return
+        # The existing dashboard keeps this token in sessionStorage after successful sign-in.
+        # This also works with dashboards served by older installations on PBS.
+        window.run_js(f"""(() => {{
+            if (location.origin !== {json.dumps(url)} || location.pathname !== "/") return;
+            const overlay = document.getElementById("login-overlay");
+            const form = document.getElementById("login-form");
+            const input = document.getElementById("token");
+            if (!overlay || !form || !input) return;
+            const key = "pbs-controller-token";
+            let lastSaved = {json.dumps(saved)};
+            const remember = () => {{
+                const token = sessionStorage.getItem(key);
+                if (!overlay.hidden || !token || token === lastSaved) return;
+                lastSaved = token;
+                window.pywebview.api.save_controller_token(token).then(ok => {{
+                    if (!ok) alert("Signed in, but the token could not be saved to Windows Credential Manager.");
+                }});
+            }};
+            new MutationObserver(remember).observe(overlay, {{ attributeFilter: ["hidden"] }});
+            remember();
+            if (lastSaved && !sessionStorage.getItem(key) && !input.value) {{
+                input.value = lastSaved;
+                form.requestSubmit();
+                input.value = "";
+            }}
+        }})()""")
+
+    window.expose(save_controller_token)
+    window.events.loaded += attach_to_dashboard
+
+
 def main() -> None:
     supervisor = None
     try:
         config = load_config()
-        port = free_local_port()
-        supervisor = TunnelSupervisor(config, port)
-        webview.create_window(
-            "PBS Controller", "http://127.0.0.1:" + str(port),
+        while supervisor is None:
+            try:
+                port = free_local_port()
+                supervisor = TunnelSupervisor(config, port)
+            except (RuntimeError, OSError) as exc:
+                config = ask_config(config, str(exc))
+        url = f"http://127.0.0.1:{port}"
+        window = webview.create_window(
+            "PBS Controller", url,
             width=1270, height=900, min_size=(800, 560),
         )
+        remember_token(window, url, config)
         webview.start(gui="edgechromium", debug=False)
     except Exception as exc:
-        message("PBS Controller", str(exc) + "\n\nRun 'ssh -N -T -L 8765:127.0.0.1:8765 -- " +
-                (config["user"] + "@" + config["host"] if "config" in locals() else "pbs-tunnel@pbs") +
-                "' in a terminal first to verify SSH and the host fingerprint.\nConfig: " + str(CONFIG))
+        message("PBS Controller", str(exc))
     finally:
         if supervisor is not None:
             supervisor.close()

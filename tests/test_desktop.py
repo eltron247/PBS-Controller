@@ -2,8 +2,10 @@
 import io
 import subprocess
 import sys
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
 
 with patch.dict(sys.modules, {"webview": Mock()}):
     from desktop import app as desktop
@@ -36,6 +38,7 @@ class DesktopTests(unittest.TestCase):
         args = popen.call_args.args[0]
         self.assertEqual(args[-2:], ["--", "pbs-tunnel@pbs"])
         self.assertIn("127.0.0.1:12345:127.0.0.1:8765", args)
+        self.assertIn("StrictHostKeyChecking=accept-new", args)
 
     def test_waits_for_controller_health_through_ssh(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"")))
@@ -65,6 +68,14 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "host key verification failed"):
                 desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
         self.assertTrue(proc.stderr.closed)
+
+    def test_changed_host_key_surfaces_as_a_connection_error(self):
+        proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")))
+        proc.poll.return_value = 255
+        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+                patch.object(desktop.subprocess, "Popen", return_value=proc):
+            with self.assertRaisesRegex(RuntimeError, "no longer matches the trusted key"):
+                desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
 
     def test_supervision_retries_same_port_with_backoff_and_closes(self):
         supervisor = desktop.TunnelSupervisor.__new__(desktop.TunnelSupervisor)
@@ -99,14 +110,56 @@ class DesktopTests(unittest.TestCase):
                         desktop.validate_config(settings)
         desktop.validate_config({**desktop.DEFAULTS, "user": "root"})
 
-    def test_prompt_validates_before_saving(self):
-        tkinter = Mock()
-        tkinter.simpledialog.askstring.side_effect = ["-host", "user", ""]
-        with patch.dict(sys.modules, {"tkinter": tkinter}), \
-                patch.object(desktop, "CONFIG") as config:
-            with self.assertRaises(ValueError):
-                desktop.ask_config()
-        config.write_text.assert_not_called()
+    def test_settings_round_trip_and_keep_defaults_for_old_files(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(desktop, "CONFIG", Path(directory) / "config.json"), \
+                patch.object(desktop, "ask_config") as prompt:
+            desktop.save_config({"host": "backup.example", "identity_file": "my-key"})
+            self.assertEqual(desktop.load_config(), {
+                **desktop.DEFAULTS, "host": "backup.example", "identity_file": "my-key",
+            })
+            prompt.assert_not_called()
+
+    def test_bad_saved_settings_reopen_the_connection_form(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(desktop, "CONFIG", Path(directory) / "config.json"), \
+                patch.object(desktop, "ask_config") as prompt:
+            desktop.save_config({"ssh_port": None})
+            self.assertIs(desktop.load_config(), prompt.return_value)
+            self.assertIn("saved connection settings", prompt.call_args.kwargs["problem"])
+
+    def test_connection_failure_reopens_the_form_with_previous_settings(self):
+        settings = {**desktop.DEFAULTS, "host": "backup.example"}
+        supervisor = Mock()
+        with patch.object(desktop, "load_config", return_value=settings), \
+                patch.object(desktop, "free_local_port", return_value=12345), \
+                patch.object(desktop, "TunnelSupervisor", side_effect=[RuntimeError("SSH failed"), supervisor]), \
+                patch.object(desktop, "ask_config", return_value=settings) as prompt, \
+                patch.object(desktop, "remember_token"), patch.object(desktop, "webview"):
+            desktop.main()
+        prompt.assert_called_once_with(settings, "SSH failed")
+        supervisor.close.assert_called_once_with()
+
+    def test_token_storage_is_scoped_to_the_pbs_connection_and_dashboard(self):
+        port_url = "http://127.0.0.1:12345"
+        token = "test-token-for-the-credential-store-only"
+        credential_api = Mock()
+        credential_api.CredRead.return_value = {"CredentialBlob": token.encode("utf-16-le")}
+        package = Mock(win32cred=credential_api)
+        window = Mock()
+        window.events.loaded = MagicMock()
+        window.get_current_url.return_value = port_url + "/"
+        with patch.dict(sys.modules, {"win32ctypes.pywin32": package}):
+            desktop.remember_token(window, port_url, {**desktop.DEFAULTS, "host": "Backup.Example"})
+        credential_api.CredRead.assert_called_once_with(
+            "PBS Controller:pbs-tunnel@backup.example:22/8765", credential_api.CRED_TYPE_GENERIC,
+        )
+        save = window.expose.call_args.args[0]
+        self.assertTrue(save(token))
+        self.assertEqual(credential_api.CredWrite.call_args.args[0]["CredentialBlob"], token)
+        window.get_current_url.return_value = "https://example.com/"
+        self.assertFalse(save(token))
+        credential_api.CredWrite.assert_called_once()
 
 
 if __name__ == "__main__":

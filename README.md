@@ -45,21 +45,19 @@ Prefer a dedicated `pbs-tunnel` SSH account and key restricted to forwarding to 
 
 ## Windows desktop application
 
-```powershell
-py -m pip install -r desktop/requirements.txt
-py desktop/app.py
-```
+Open the latest successful [Controller CI run on `main`](https://github.com/eltron247/PBS-Controller/actions/workflows/ci.yml?query=branch%3Amain), download `PBS-Controller-Windows` under **Artifacts**, and extract the ZIP. Double-click `PBS-Controller.exe` to open the app. The EXE bundles Python and the desktop dependencies. Windows OpenSSH and the WebView2 Runtime are required.
 
-The first run creates `%APPDATA%\\PBS-Controller\\config.json` and opens an embedded window. Edit the config with your PBS SSH hostname, username (default `pbs-tunnel`), and optional identity key path. The desktop launcher uses Windows OpenSSH to build an SSH tunnel to the same localhost-only web service (and verifies SSH host keys normally); the remote API token is entered into the UI. Configure SSH-key authentication and use the tunnel command above once to verify the host fingerprint against a trusted source. If SSH exits while the window is open, the launcher retries on the same local port with backoff; page polling recovers automatically. SSH diagnostics are drained continuously into a bounded memory buffer.
+On the first run, enter your PBS hostname, SSH username (default `pbs-tunnel`), and optional private key. The app remembers these settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. If the connection fails, the app opens the connection form so you can correct the settings or retry.
 
-To build an EXE on Windows:
+Enter the controller API token after the window connects. After successful sign-in, the app saves the token in Windows Credential Manager for that PBS connection and reuses it on later launches. If SSH exits while the window is open, the launcher retries and the page resumes polling when the service returns.
+
+GitHub Actions builds the EXE on pull requests and pushes to `main`. It runs the test suite and checks that the packaged app opens its first-run setup before uploading the artifact. To build and check it locally on Windows, run these commands from the repository root:
 
 ```powershell
 py -m pip install pyinstaller -r desktop/requirements.txt
 py -m PyInstaller --noconfirm --onefile --windowed --name PBS-Controller --collect-all webview desktop/app.py
+pwsh -File desktop/Test-WindowsExecutable.ps1 dist/PBS-Controller.exe
 ```
-
-GitHub Actions also builds a downloadable Windows EXE artifact on changes to `main`.
 
 ## CLI fallback
 
@@ -84,7 +82,7 @@ The existing log file is preserved and appended to. If you configure log rotatio
 
 ## Security / constraints
 
-- Access token is a randomly generated bearer secret. Never paste it into an issue or commit it. It is stored only in browser session storage, not a URL.
+- Access token is a randomly generated bearer secret. Never paste it into an issue or commit it. In a browser, it is stored in session storage. The Windows app also saves it for the current Windows user in Credential Manager.
 - The FastAPI service runs unprivileged. Privileged actions are limited to two allowlisted systemctl commands; no arbitrary shell execution API exists.
 - Confirmed stop records `stopping` before queuing `systemctl stop --no-block`; systemd allows up to 45 seconds to terminate the control group. The run then records `interrupted`. This **can interrupt and invalidate an in-progress backup**; use only when necessary.
 - Responses include a strict same-origin Content Security Policy, `nosniff`, and `no-referrer` headers.
