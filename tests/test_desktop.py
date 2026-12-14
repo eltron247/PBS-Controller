@@ -90,6 +90,32 @@ class DesktopTests(unittest.TestCase):
                 desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
         self.assertTrue(proc.stderr.closed)
 
+    def test_ssh_port_refusal_identifies_the_windows_to_ssh_connection(self):
+        detail = b"ssh: connect to host pbs port 22: Connection refused\n"
+        proc = Mock(stderr=io.BufferedReader(io.BytesIO(detail)))
+        proc.poll.return_value = 255
+        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+                patch.object(desktop.subprocess, "Popen", return_value=proc):
+            with self.assertRaisesRegex(RuntimeError, "Windows could not connect to SSH on pbs port 22"):
+                desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
+
+    def test_tunnel_reports_controller_refusal_without_repeated_channel_details(self):
+        detail = b"channel 1: open failed: connect failed: Connection refused\n" * 16
+        proc = Mock(stderr=io.BufferedReader(io.BytesIO(detail)))
+        proc.poll.side_effect = (None, 0)
+        connection = Mock()
+        connection.getresponse.side_effect = desktop.HTTPException("Connection closed")
+        settings = {**desktop.DEFAULTS, "remote_port": 8766}
+        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+                patch.object(desktop.subprocess, "Popen", return_value=proc), \
+                patch.object(desktop, "HTTPConnection", return_value=connection), \
+                patch.object(desktop.time, "monotonic", side_effect=(0, 0, 13)), \
+                patch.object(desktop.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "SSH sign-in succeeded.*127.0.0.1:8766") as error:
+                desktop.start_tunnel(settings, 12345)
+        self.assertIn("pbs-controller.service", str(error.exception))
+        self.assertNotIn("channel 1", str(error.exception))
+
     def test_changed_host_key_surfaces_as_a_connection_error(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")))
         proc.poll.return_value = 255

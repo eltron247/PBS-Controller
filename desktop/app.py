@@ -325,6 +325,10 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
                 )
             if password is not None and "permission denied" in detail.casefold():
                 raise AuthenticationError("SSH rejected the sign-in. Check the username and SSH password.\n\n" + detail)
+            if any(line.startswith("ssh: connect to host ") and "connection refused" in line
+                   for line in detail.casefold().splitlines()):
+                raise RuntimeError(f"Windows could not connect to SSH on {settings['host']} port {settings['ssh_port']}. "
+                                   "Check that the SSH service is listening on that port.")
             raise RuntimeError("SSH could not connect. Check the address and your SSH sign-in details.\n\n" + detail)
         connection = HTTPConnection("127.0.0.1", local_port, timeout=0.3)
         try:
@@ -337,8 +341,20 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
             connection.close()
         time.sleep(0.15)
     tunnel.close()
+    detail = tunnel.error_tail()
+    channel_errors = [line for line in detail.casefold().splitlines()
+                      if line.startswith("channel ") and "open failed:" in line]
+    endpoint = f"127.0.0.1:{settings['remote_port']}"
+    if any("connection refused" in line for line in channel_errors):
+        raise RuntimeError(f"SSH sign-in succeeded, but the PBS server refused the connection to {endpoint}.\n\n"
+                           "Check that pbs-controller.service is installed and running on PBS, and that its listening "
+                           "port matches Controller port below.")
+    if any("administratively prohibited" in line for line in channel_errors):
+        raise RuntimeError(f"SSH sign-in succeeded, but the server blocked forwarding to {endpoint}.\n\n"
+                           "The PBS SSH account needs permission to forward to this address and port.")
+    diagnostics = "\n".join(dict.fromkeys(detail.splitlines()))
     raise RuntimeError("The PBS Controller service did not respond through SSH. "
-                       "Check that the service is running and the controller port is correct.\n\n" + tunnel.error_tail())
+                       "Check that the service is running and the controller port is correct.\n\n" + diagnostics)
 
 
 class TunnelSupervisor:
