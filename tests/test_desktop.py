@@ -116,6 +116,54 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("pbs-controller.service", str(error.exception))
         self.assertNotIn("channel 1", str(error.exception))
 
+    def test_admin_connection_starts_the_controller_once_and_retries_the_tunnel(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        tunnel = Mock()
+        password = "test-only SSH credential"
+        with patch.object(desktop, "start_tunnel", side_effect=[desktop.ControllerUnavailable("Refused"), tunnel]) as connect, \
+                patch.object(desktop, "start_controller_service") as start:
+            self.assertIs(desktop.connect_controller(settings, 12345, password), tunnel)
+        start.assert_called_once_with(settings, password)
+        self.assertTrue(connect.call_args_list[0].kwargs["fail_fast_on_refusal"])
+        self.assertEqual(connect.call_args_list[1].kwargs, {"password": password})
+
+    def test_healthy_and_tunnel_only_connections_do_not_start_the_service(self):
+        root = {**desktop.DEFAULTS, "user": "root"}
+        for settings, failure in ((root, None), ({**root, "start_service": False}, desktop.ControllerUnavailable),
+                                  (dict(desktop.DEFAULTS), desktop.ControllerUnavailable), (root, desktop.AuthenticationError)):
+            with self.subTest(settings=settings, failure=failure), \
+                    patch.object(desktop, "start_tunnel", side_effect=failure), \
+                    patch.object(desktop, "start_controller_service") as start:
+                if failure:
+                    with self.assertRaises(failure):
+                        desktop.connect_controller(settings, 12345, None)
+                else:
+                    desktop.connect_controller(settings, 12345, None)
+                start.assert_not_called()
+
+    def test_start_service_targets_only_the_controller_unit(self):
+        for user in ("root", "administrator"):
+            settings = {**desktop.DEFAULTS, "user": user}
+            ssh = Mock()
+            ssh.proc.wait.return_value = 0
+            with self.subTest(user=user), patch.object(desktop, "open_ssh", return_value=ssh) as connect:
+                desktop.start_controller_service(settings, "test password")
+                settings_arg, options, password, command = connect.call_args.args
+                self.assertEqual((settings_arg, options, password), (settings, [], "test password"))
+                self.assertIn("systemctl --no-ask-password start pbs-controller.service", command)
+                self.assertNotIn("pbs-truenas-backup", command)
+                self.assertEqual("/usr/bin/sudo -n " in command, user != "root")
+                ssh.close.assert_called_once()
+
+    def test_missing_service_is_reported_as_a_server_installation_requirement(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        ssh = Mock()
+        ssh.proc.wait.return_value = 42
+        with patch.object(desktop, "open_ssh", return_value=ssh):
+            with self.assertRaisesRegex(RuntimeError, "pbs-controller.service is missing"):
+                desktop.start_controller_service(settings, None)
+        ssh.close.assert_called_once()
+
     def test_changed_host_key_surfaces_as_a_connection_error(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")))
         proc.poll.return_value = 255

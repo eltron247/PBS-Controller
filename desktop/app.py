@@ -27,6 +27,7 @@ DEFAULTS = {
     "identity_file": "",
     "auth_method": "key",
     "remember_password": False,
+    "start_service": None,
 }
 
 
@@ -39,6 +40,15 @@ class Connection:
 
 class AuthenticationError(RuntimeError):
     pass
+
+
+class ControllerUnavailable(RuntimeError):
+    pass
+
+
+def should_start_service(settings: dict) -> bool:
+    choice = settings.get("start_service")
+    return settings["user"] == "root" if choice is None else choice
 
 
 def message(title: str, msg: str) -> None:
@@ -60,6 +70,11 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
     class ConnectionDialog(simpledialog.Dialog):
         def body(self, frame):
             self.inputs = {}
+            defaults = settings or DEFAULTS
+            self.username = tk.StringVar(value=defaults["user"])
+            self.start_service = tk.BooleanVar(value=should_start_service(defaults))
+            self.automatic_start_choice = defaults["start_service"] is None
+            self.username.trace_add("write", self.update_start_choice)
             fields = (
                 ("host", "PBS hostname or IP"),
                 ("user", "SSH username"),
@@ -76,14 +91,16 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
             for key, label in fields:
                 ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
                 entry = ttk.Entry(frame, width=36, show="*" if key == "password" else "")
-                if key != "password":
-                    entry.insert(0, str((settings or DEFAULTS)[key]))
+                if key == "user":
+                    entry.configure(textvariable=self.username)
+                elif key != "password":
+                    entry.insert(0, str(defaults[key]))
                 entry.grid(row=row, column=1, sticky="ew", padx=8, pady=4)
                 self.inputs[key] = entry
                 if key == "identity_file":
                     ttk.Button(frame, text="Browse…", command=self.browse).grid(row=row, column=2, padx=(0, 8))
                 if key == "password":
-                    self.remember = tk.BooleanVar(value=(settings or DEFAULTS)["remember_password"])
+                    self.remember = tk.BooleanVar(value=defaults["remember_password"])
                     row += 1
                     ttk.Checkbutton(frame, text="Remember SSH password", variable=self.remember).grid(
                         row=row, column=1, sticky="w", padx=8,
@@ -93,8 +110,19 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
                         row=row, column=1, columnspan=2, sticky="w", padx=8, pady=(0, 5),
                     )
                 row += 1
+            ttk.Checkbutton(frame, text="Start the PBS Controller service if needed (SSH administrator)",
+                            variable=self.start_service, command=self.choose_start_option).grid(
+                row=row, columnspan=3, sticky="w", padx=8, pady=5,
+            )
             frame.columnconfigure(1, weight=1)
             return self.inputs["password" if settings and settings["auth_method"] == "password" else "host"]
+
+        def update_start_choice(self, *_):
+            if self.automatic_start_choice:
+                self.start_service.set(self.username.get().strip() == "root")
+
+        def choose_start_option(self):
+            self.automatic_start_choice = False
 
         def browse(self):
             path = filedialog.askopenfilename(parent=self, title="Choose an SSH private key")
@@ -115,7 +143,8 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
             password = self.inputs["password"].get() or None
             candidate = {key: entry.get().strip() for key, entry in self.inputs.items() if key != "password"}
             candidate.update(auth_method="password" if password else "key",
-                             remember_password=bool(password and self.remember.get()))
+                             remember_password=bool(password and self.remember.get()),
+                             start_service=self.start_service.get())
             try:
                 validate_config(candidate)
                 if password is not None:
@@ -179,6 +208,8 @@ def validate_config(settings: dict) -> None:
         raise ValueError("Enter a path to your SSH private key or leave it blank.")
     if settings.get("auth_method") not in ("key", "password") or not isinstance(settings.get("remember_password"), bool):
         raise ValueError("Invalid SSH authentication settings.")
+    if settings.get("start_service") is not None and not isinstance(settings["start_service"], bool):
+        raise ValueError("Invalid controller service startup setting.")
     for port_name in ("ssh_port", "remote_port"):
         label = "SSH port" if port_name == "ssh_port" else "Controller port"
         try:
@@ -259,20 +290,18 @@ class Tunnel:
         self.proc.stderr.close()
 
 
-def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | None = None,
-                 *, password: str | None = None) -> Tunnel:
-    validate_config(settings)
+def open_ssh(settings: dict, options: list[str], password: str | None, command: str | None = None) -> Tunnel:
     ssh = shutil.which("ssh.exe") or shutil.which("ssh")
     if not ssh:
         raise RuntimeError("Windows OpenSSH client not found on PATH. Install the Windows OpenSSH Client.")
     dest = settings["user"] + "@" + settings["host"]
     args = [
-        ssh, "-N", "-T", "-o", "ExitOnForwardFailure=yes",
+        ssh, "-T",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-p", str(settings["ssh_port"]),
-        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{settings['remote_port']}",
+        *options,
     ]
     env = None
     payload = None
@@ -294,6 +323,8 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
                "PBS_CONTROLLER_ASKPASS": "1"}
         env.pop("SSH_ASKPASS_PROMPT", None)
     args.extend(["--", dest])
+    if command is not None:
+        args.append(command)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         args, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
@@ -309,11 +340,24 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
         except OSError:
             tunnel.close()
             raise
+    return tunnel
+
+
+def forwarding_failures(detail: str) -> list[str]:
+    return [line for line in detail.casefold().splitlines() if line.startswith("channel ") and "open failed:" in line]
+
+
+def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | None = None,
+                 *, password: str | None = None, fail_fast_on_refusal: bool = False) -> Tunnel:
+    validate_config(settings)
+    options = ["-N", "-o", "ExitOnForwardFailure=yes",
+               "-L", f"127.0.0.1:{local_port}:127.0.0.1:{settings['remote_port']}"]
+    tunnel = open_ssh(settings, options, password)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         if stopping is not None and stopping.is_set():
             break
-        if proc.poll() is not None:
+        if tunnel.proc.poll() is not None:
             tunnel.close()
             detail = tunnel.error_tail()
             if any(warning in detail for warning in (
@@ -339,16 +383,17 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
             pass
         finally:
             connection.close()
+        if fail_fast_on_refusal and any("connection refused" in line for line in forwarding_failures(tunnel.error_tail())):
+            break
         time.sleep(0.15)
     tunnel.close()
     detail = tunnel.error_tail()
-    channel_errors = [line for line in detail.casefold().splitlines()
-                      if line.startswith("channel ") and "open failed:" in line]
+    channel_errors = forwarding_failures(detail)
     endpoint = f"127.0.0.1:{settings['remote_port']}"
     if any("connection refused" in line for line in channel_errors):
-        raise RuntimeError(f"SSH sign-in succeeded, but the PBS server refused the connection to {endpoint}.\n\n"
-                           "Check that pbs-controller.service is installed and running on PBS, and that its listening "
-                           "port matches Controller port below.")
+        raise ControllerUnavailable(f"SSH sign-in succeeded, but the PBS server refused the connection to {endpoint}.\n\n"
+                                    "Check that pbs-controller.service is installed and running on PBS, and that its listening "
+                                    "port matches Controller port below.")
     if any("administratively prohibited" in line for line in channel_errors):
         raise RuntimeError(f"SSH sign-in succeeded, but the server blocked forwarding to {endpoint}.\n\n"
                            "The PBS SSH account needs permission to forward to this address and port.")
@@ -357,12 +402,50 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
                        "Check that the service is running and the controller port is correct.\n\n" + diagnostics)
 
 
+def start_controller_service(settings: dict, password: str | None) -> None:
+    validate_config(settings)
+    # The only remote state change requested by this command is starting the controller's service.
+    sudo = "" if settings["user"] == "root" else "/usr/bin/sudo -n "
+    command = (
+        "export LC_ALL=C; "
+        "state=$(/usr/bin/systemctl show --property=LoadState --value pbs-controller.service 2>/dev/null); "
+        'if [ "$state" = not-found ]; then exit 42; fi; '
+        f"exec {sudo}/usr/bin/systemctl --no-ask-password start pbs-controller.service"
+    )
+    ssh = open_ssh(settings, [], password, command)
+    try:
+        result = ssh.proc.wait(timeout=25)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Timed out waiting for the PBS Controller service to start. Retry to check its health.") from None
+    finally:
+        ssh.close()
+    if result == 42:
+        raise RuntimeError("PBS responded over SSH, but pbs-controller.service is missing. "
+                           "The PBS Controller server component needs a one-time installation on this host.")
+    if result != 0:
+        detail = ssh.error_tail()
+        if not detail:
+            detail = "Check that the SSH account can run the service start command on PBS."
+        raise RuntimeError("PBS did not start pbs-controller.service.\n\n" + detail)
+
+
+def connect_controller(settings: dict, port: int, password: str | None) -> Tunnel:
+    auto_start = should_start_service(settings)
+    try:
+        return start_tunnel(settings, port, password=password, fail_fast_on_refusal=auto_start)
+    except ControllerUnavailable:
+        if not auto_start:
+            raise
+    start_controller_service(settings, password)
+    return start_tunnel(settings, port, password=password)
+
+
 class TunnelSupervisor:
     def __init__(self, settings: dict, port: int, password: str | None = None):
         self.settings, self.port = settings, port
         self.password = password
         self.stopping = threading.Event()
-        self.tunnel = start_tunnel(settings, port, password=password)
+        self.tunnel = connect_controller(settings, port, password)
         self.worker = threading.Thread(target=self._supervise, name="ssh-supervisor", daemon=True)
         self.worker.start()
 

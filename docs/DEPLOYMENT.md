@@ -46,6 +46,8 @@ journalctl -u pbs-controller.service -n 100 --no-pager
 
 The desktop app uses Windows OpenSSH and WebView2. On first use, enter the host and SSH username, then enter an SSH password or leave it blank to use a private key or agent. Password sign-in requires the server to allow SSH password authentication for that account. The app saves connection settings to `%APPDATA%\PBS-Controller\config.json`. **Remember SSH password** saves the password separately in Windows Credential Manager after the connection succeeds. OpenSSH automatically remembers a new host and rejects a changed key. The launcher displays connection failures and lets you correct settings or retry in the app. A successful dashboard sign-in saves the API token in Windows Credential Manager for later launches. A tunnel-only key intentionally cannot open a remote shell. Existing configs using root continue to work.
 
+When PBS refuses a connection to the controller port, the desktop app can start an installed `pbs-controller.service` and retry the health check. This is enabled by default for `root`. For another SSH administrator, the **Start the PBS Controller service if needed** option requires permission to run `/usr/bin/sudo -n /usr/bin/systemctl --no-ask-password start pbs-controller.service` on PBS. Tunnel-only accounts can connect to a running controller. The server installer remains a separate one-time setup step.
+
 For browsers on another computer, create a tunnel:
 
 ```sh

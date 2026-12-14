@@ -51,6 +51,8 @@ On the first run, enter your PBS hostname and SSH username, then enter your **SS
 
 The app remembers your connection settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. The SSH server must allow password authentication for the account if you sign in with a password.
 
+If the controller port is closed, the launcher can start the installed `pbs-controller.service` on PBS and then open the dashboard. This is enabled by default for `root`. Other SSH administrators can select **Start the PBS Controller service if needed** if their account can start the unit with passwordless sudo. The PBS server component needs a one-time installation. Opening the dashboard does not start a backup.
+
 Enter the controller API token after the window connects. After successful sign-in, the app saves the token in Windows Credential Manager for that PBS connection and reuses it on later launches. If SSH exits while the window is open, the launcher retries and the page resumes polling when the service returns.
 
 GitHub Actions builds the EXE on pull requests and pushes to `main`. It runs the test suite and checks that the packaged app opens its first-run setup before uploading the artifact. To build and check it locally on Windows, run these commands from the repository root:
