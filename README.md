@@ -47,7 +47,9 @@ Prefer a dedicated `pbs-tunnel` SSH account and key restricted to forwarding to 
 
 Open the latest successful [Controller CI run on `main`](https://github.com/eltron247/PBS-Controller/actions/workflows/ci.yml?query=branch%3Amain), download `PBS-Controller-Windows` under **Artifacts**, and extract the ZIP. Double-click `PBS-Controller.exe` to open the app. The EXE bundles Python and the desktop dependencies. Windows OpenSSH and the WebView2 Runtime are required.
 
-On the first run, enter your PBS hostname, SSH username (default `pbs-tunnel`), and optional private key. The app remembers these settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. If the connection fails, the app opens the connection form so you can correct the settings or retry.
+On the first run, enter your PBS hostname and SSH username, then enter your **SSH password** or leave it blank to use an SSH key or agent. Select **Remember SSH password** to reuse it on later launches. Windows Credential Manager stores the password after a successful connection. If the connection fails, the app reopens the form so you can correct your settings. You can also reopen it from **Connection → Reconnect with different settings**.
+
+The app remembers your connection settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. The SSH server must allow password authentication for the account if you sign in with a password.
 
 Enter the controller API token after the window connects. After successful sign-in, the app saves the token in Windows Credential Manager for that PBS connection and reuses it on later launches. If SSH exits while the window is open, the launcher retries and the page resumes polling when the service returns.
 

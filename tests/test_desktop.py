@@ -39,6 +39,27 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(args[-2:], ["--", "pbs-tunnel@pbs"])
         self.assertIn("127.0.0.1:12345:127.0.0.1:8765", args)
         self.assertIn("StrictHostKeyChecking=accept-new", args)
+        self.assertIn("BatchMode=yes", args)
+
+    def test_password_goes_to_askpass_over_stdin(self):
+        proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"")), stdin=MagicMock())
+        proc.poll.return_value = None
+        connection = Mock()
+        connection.getresponse.return_value = Mock(status=200)
+        password = " a test password! "
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+                patch.object(desktop.subprocess, "Popen", return_value=proc) as popen, \
+                patch.object(desktop, "HTTPConnection", return_value=connection):
+            tunnel = desktop.start_tunnel(dict(desktop.DEFAULTS), 12345, password=password)
+        self.addCleanup(tunnel.close)
+        args = popen.call_args.args[0]
+        self.assertIn("PreferredAuthentications=password", args)
+        self.assertIn("StrictHostKeyChecking=accept-new", args)
+        self.assertNotIn(password, args)
+        self.assertNotIn(password, popen.call_args.kwargs["env"].values())
+        self.assertEqual(popen.call_args.kwargs["env"]["SSH_ASKPASS_REQUIRE"], "force")
+        proc.stdin.__enter__.return_value.write.assert_called_once_with(b" a test password! \n")
 
     def test_waits_for_controller_health_through_ssh(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"")))
@@ -81,6 +102,7 @@ class DesktopTests(unittest.TestCase):
         supervisor = desktop.TunnelSupervisor.__new__(desktop.TunnelSupervisor)
         supervisor.settings = dict(desktop.DEFAULTS)
         supervisor.port = 12345
+        supervisor.password = None
         old, recovered = Mock(), Mock()
         old.proc.poll.return_value = 255
         supervisor.tunnel = old
@@ -98,8 +120,22 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(start.call_count, 3)
         for call in start.call_args_list:
             self.assertEqual(call.args, (supervisor.settings, 12345, supervisor.stopping))
+            self.assertEqual(call.kwargs, {"password": None})
         old.close.assert_called_once()
         recovered.close.assert_called_once()
+
+    def test_rejected_saved_password_stops_automatic_retries(self):
+        supervisor = desktop.TunnelSupervisor.__new__(desktop.TunnelSupervisor)
+        supervisor.settings = dict(desktop.DEFAULTS)
+        supervisor.port = 12345
+        supervisor.password = "a test password"
+        supervisor.tunnel = None
+        supervisor.stopping = Mock()
+        supervisor.stopping.wait.side_effect = [False, False, True]
+        with patch.object(desktop, "start_tunnel", side_effect=desktop.AuthenticationError("Rejected")) as start:
+            supervisor._supervise()
+        self.assertEqual(supervisor.stopping.wait.call_count, 2)
+        start.assert_called_once()
 
     def test_invalid_hosts_and_users_are_rejected(self):
         for field in ("host", "user"):
@@ -115,7 +151,7 @@ class DesktopTests(unittest.TestCase):
                 patch.object(desktop, "CONFIG", Path(directory) / "config.json"), \
                 patch.object(desktop, "ask_config") as prompt:
             desktop.save_config({"host": "backup.example", "identity_file": "my-key"})
-            self.assertEqual(desktop.load_config(), {
+            self.assertEqual(desktop.load_config().settings, {
                 **desktop.DEFAULTS, "host": "backup.example", "identity_file": "my-key",
             })
             prompt.assert_not_called()
@@ -130,15 +166,42 @@ class DesktopTests(unittest.TestCase):
 
     def test_connection_failure_reopens_the_form_with_previous_settings(self):
         settings = {**desktop.DEFAULTS, "host": "backup.example"}
+        connection = desktop.Connection(settings)
         supervisor = Mock()
-        with patch.object(desktop, "load_config", return_value=settings), \
+        with patch.object(desktop, "load_config", return_value=connection), \
                 patch.object(desktop, "free_local_port", return_value=12345), \
                 patch.object(desktop, "TunnelSupervisor", side_effect=[RuntimeError("SSH failed"), supervisor]), \
-                patch.object(desktop, "ask_config", return_value=settings) as prompt, \
+                patch.object(desktop, "ask_config", return_value=connection) as prompt, \
                 patch.object(desktop, "remember_token"), patch.object(desktop, "webview"):
             desktop.main()
         prompt.assert_called_once_with(settings, "SSH failed")
         supervisor.close.assert_called_once_with()
+
+    def test_remembering_password_writes_to_credential_manager_and_loads_it(self):
+        config = {**desktop.DEFAULTS, "auth_method": "password", "remember_password": True}
+        password = "test-only credential"
+        cred = Mock()
+        cred.CredRead.return_value = {"CredentialBlob": password.encode("utf-16-le")}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(desktop, "CONFIG", Path(directory) / "config.json"), \
+                patch.dict(sys.modules, {"win32ctypes.pywin32": Mock(win32cred=cred)}):
+            desktop.save_connection(desktop.Connection(config, password, changed=True))
+            loaded = desktop.load_config()
+            written = desktop.CONFIG.read_text(encoding="utf-8")
+        self.assertNotIn(password, written)
+        self.assertEqual(loaded.password, password)
+        self.assertEqual(cred.CredWrite.call_args.args[0]["TargetName"], "PBS Controller SSH:pbs-tunnel@pbs:22")
+        self.assertEqual(cred.CredWrite.call_args.args[0]["CredentialBlob"], password)
+
+    def test_password_sign_in_without_remembering_prompts_next_launch(self):
+        settings = {**desktop.DEFAULTS, "auth_method": "password"}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(desktop, "CONFIG", Path(directory) / "config.json"), \
+                patch.object(desktop, "read_credential") as read, patch.object(desktop, "ask_config") as prompt:
+            desktop.save_config(settings)
+            desktop.load_config()
+        read.assert_not_called()
+        prompt.assert_called_once_with(settings, "Enter your SSH password to continue.")
 
     def test_token_storage_is_scoped_to_the_pbs_connection_and_dashboard(self):
         port_url = "http://127.0.0.1:12345"
@@ -151,14 +214,14 @@ class DesktopTests(unittest.TestCase):
         window.get_current_url.return_value = port_url + "/"
         with patch.dict(sys.modules, {"win32ctypes.pywin32": package}):
             desktop.remember_token(window, port_url, {**desktop.DEFAULTS, "host": "Backup.Example"})
+            save = window.expose.call_args.args[0]
+            self.assertTrue(save(token))
+            window.get_current_url.return_value = "https://example.com/"
+            self.assertFalse(save(token))
         credential_api.CredRead.assert_called_once_with(
             "PBS Controller:pbs-tunnel@backup.example:22/8765", credential_api.CRED_TYPE_GENERIC,
         )
-        save = window.expose.call_args.args[0]
-        self.assertTrue(save(token))
         self.assertEqual(credential_api.CredWrite.call_args.args[0]["CredentialBlob"], token)
-        window.get_current_url.return_value = "https://example.com/"
-        self.assertFalse(save(token))
         credential_api.CredWrite.assert_called_once()
 
 

@@ -44,7 +44,7 @@ journalctl -u pbs-controller.service -n 100 --no-pager
 
 ## Windows and browser access
 
-The desktop app uses Windows OpenSSH and WebView2. On first use, it asks for the host, username and optional private key and saves the connection settings to `%APPDATA%\PBS-Controller\config.json`. OpenSSH automatically remembers a new host and rejects a changed key. The launcher displays connection failures and lets you correct settings or retry in the app. A successful dashboard sign-in saves the API token in Windows Credential Manager for later launches. A tunnel-only key intentionally cannot open a remote shell. Existing configs using root continue to work.
+The desktop app uses Windows OpenSSH and WebView2. On first use, enter the host and SSH username, then enter an SSH password or leave it blank to use a private key or agent. Password sign-in requires the server to allow SSH password authentication for that account. The app saves connection settings to `%APPDATA%\PBS-Controller\config.json`. **Remember SSH password** saves the password separately in Windows Credential Manager after the connection succeeds. OpenSSH automatically remembers a new host and rejects a changed key. The launcher displays connection failures and lets you correct settings or retry in the app. A successful dashboard sign-in saves the API token in Windows Credential Manager for later launches. A tunnel-only key intentionally cannot open a remote shell. Existing configs using root continue to work.
 
 For browsers on another computer, create a tunnel:
 

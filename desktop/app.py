@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
@@ -24,7 +25,20 @@ DEFAULTS = {
     "ssh_port": 22,
     "remote_port": 8765,
     "identity_file": "",
+    "auth_method": "key",
+    "remember_password": False,
 }
+
+
+@dataclass
+class Connection:
+    settings: dict
+    password: str | None = field(default=None, repr=False)
+    changed: bool = False
+
+
+class AuthenticationError(RuntimeError):
+    pass
 
 
 def message(title: str, msg: str) -> None:
@@ -39,7 +53,7 @@ def message(title: str, msg: str) -> None:
         print(title + ": " + msg, file=sys.stderr)
 
 
-def ask_config(settings: dict | None = None, problem: str = "") -> dict:
+def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -49,6 +63,7 @@ def ask_config(settings: dict | None = None, problem: str = "") -> dict:
             fields = (
                 ("host", "PBS hostname or IP"),
                 ("user", "SSH username"),
+                ("password", "SSH password"),
                 ("identity_file", "SSH private key (optional)"),
                 ("ssh_port", "SSH port"),
                 ("remote_port", "Controller port"),
@@ -57,16 +72,29 @@ def ask_config(settings: dict | None = None, problem: str = "") -> dict:
                 ttk.Label(frame, text=problem, wraplength=480, justify="left").grid(
                     row=0, columnspan=3, sticky="w", padx=8, pady=(5, 10),
                 )
-            for row, (key, label) in enumerate(fields, start=1):
+            row = 1
+            for key, label in fields:
                 ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
-                entry = ttk.Entry(frame, width=36)
-                entry.insert(0, str((settings or DEFAULTS)[key]))
+                entry = ttk.Entry(frame, width=36, show="*" if key == "password" else "")
+                if key != "password":
+                    entry.insert(0, str((settings or DEFAULTS)[key]))
                 entry.grid(row=row, column=1, sticky="ew", padx=8, pady=4)
                 self.inputs[key] = entry
                 if key == "identity_file":
                     ttk.Button(frame, text="Browse…", command=self.browse).grid(row=row, column=2, padx=(0, 8))
+                if key == "password":
+                    self.remember = tk.BooleanVar(value=(settings or DEFAULTS)["remember_password"])
+                    row += 1
+                    ttk.Checkbutton(frame, text="Remember SSH password", variable=self.remember).grid(
+                        row=row, column=1, sticky="w", padx=8,
+                    )
+                    row += 1
+                    ttk.Label(frame, text="Leave the password blank to use an SSH key or agent.").grid(
+                        row=row, column=1, columnspan=2, sticky="w", padx=8, pady=(0, 5),
+                    )
+                row += 1
             frame.columnconfigure(1, weight=1)
-            return self.inputs["host"]
+            return self.inputs["password" if settings and settings["auth_method"] == "password" else "host"]
 
         def browse(self):
             path = filedialog.askopenfilename(parent=self, title="Choose an SSH private key")
@@ -84,14 +112,18 @@ def ask_config(settings: dict | None = None, problem: str = "") -> dict:
             buttons.pack()
 
         def validate(self):
-            candidate = {key: entry.get().strip() for key, entry in self.inputs.items()}
+            password = self.inputs["password"].get() or None
+            candidate = {key: entry.get().strip() for key, entry in self.inputs.items() if key != "password"}
+            candidate.update(auth_method="password" if password else "key",
+                             remember_password=bool(password and self.remember.get()))
             try:
                 validate_config(candidate)
-                save_config(candidate)
-            except (OSError, ValueError) as exc:
+                if password is not None:
+                    password_input(password)
+            except ValueError as exc:
                 messagebox.showerror("PBS Controller", str(exc), parent=self)
                 return False
-            self.result = candidate
+            self.result = Connection(candidate, password, changed=True)
             return True
 
     root = tk.Tk()
@@ -118,7 +150,7 @@ def save_config(settings: dict) -> None:
             pending.unlink(missing_ok=True)
 
 
-def load_config() -> dict:
+def load_config(edit: bool = False) -> Connection:
     try:
         saved = json.loads(CONFIG.read_text(encoding="utf-8"))
         if not isinstance(saved, dict):
@@ -129,7 +161,12 @@ def load_config() -> dict:
         return ask_config()
     except (OSError, ValueError):
         return ask_config(problem="The saved connection settings could not be read. Enter your connection details to continue.")
-    return settings
+    if edit:
+        return ask_config(settings)
+    if settings["auth_method"] == "password":
+        password = read_credential(ssh_password_target(settings)) if settings["remember_password"] else None
+        return Connection(settings, password) if password else ask_config(settings, "Enter your SSH password to continue.")
+    return Connection(settings)
 
 
 def validate_config(settings: dict) -> None:
@@ -140,6 +177,8 @@ def validate_config(settings: dict) -> None:
         raise ValueError("Enter a valid PBS hostname or IP and SSH username.")
     if not isinstance(settings.get("identity_file", ""), str):
         raise ValueError("Enter a path to your SSH private key or leave it blank.")
+    if settings.get("auth_method") not in ("key", "password") or not isinstance(settings.get("remember_password"), bool):
+        raise ValueError("Invalid SSH authentication settings.")
     for port_name in ("ssh_port", "remote_port"):
         label = "SSH port" if port_name == "ssh_port" else "Controller port"
         try:
@@ -155,6 +194,38 @@ def free_local_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def password_input(password: str) -> bytes:
+    encoded = password.encode("utf-8")
+    if not encoded or len(encoded) > 1022 or any(char in password for char in "\r\n\0"):
+        raise ValueError("Enter an SSH password on one line, up to 1022 UTF-8 bytes.")
+    return encoded + b"\n"
+
+
+def askpass() -> int:
+    """Relay one password from the SSH process's inherited pipe to its askpass output pipe."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    if (len(sys.argv) != 2 or not sys.argv[1].rstrip().endswith("'s password:")
+            or os.environ.get("SSH_ASKPASS_PROMPT") == "confirm"):
+        return 1
+    # A windowed Python process can lack sys.stdin/sys.stdout even with valid Windows handles.
+    get_handle = ctypes.WinDLL("kernel32", use_last_error=True).GetStdHandle
+    get_handle.argtypes = (wintypes.DWORD,)
+    get_handle.restype = wintypes.HANDLE
+    try:
+        with os.fdopen(msvcrt.open_osfhandle(get_handle(-10), os.O_RDONLY | os.O_BINARY), "rb") as source:
+            value = source.readline(1024)
+        if not 1 < len(value) <= 1023 or not value.endswith(b"\n"):
+            return 1
+        with os.fdopen(msvcrt.open_osfhandle(get_handle(-11), os.O_WRONLY | os.O_BINARY), "wb") as sink:
+            sink.write(value)
+    except (OSError, TypeError, ValueError):
+        return 1
+    return 0
 
 
 class Tunnel:
@@ -188,29 +259,56 @@ class Tunnel:
         self.proc.stderr.close()
 
 
-def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | None = None) -> Tunnel:
+def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | None = None,
+                 *, password: str | None = None) -> Tunnel:
     validate_config(settings)
     ssh = shutil.which("ssh.exe") or shutil.which("ssh")
     if not ssh:
         raise RuntimeError("Windows OpenSSH client not found on PATH. Install the Windows OpenSSH Client.")
     dest = settings["user"] + "@" + settings["host"]
     args = [
-        ssh, "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        ssh, "-N", "-T", "-o", "ExitOnForwardFailure=yes",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-p", str(settings["ssh_port"]),
         "-L", f"127.0.0.1:{local_port}:127.0.0.1:{settings['remote_port']}",
     ]
-    if settings.get("identity_file"):
-        args.extend(["-i", settings["identity_file"]])
+    env = None
+    payload = None
+    if password is None:
+        args.extend(["-o", "BatchMode=yes"])
+        if settings["identity_file"]:
+            args.extend(["-i", settings["identity_file"]])
+    else:
+        payload = password_input(password)
+        helper = Path(sys.executable)
+        if not getattr(sys, "frozen", False):
+            helper = Path(__file__).resolve().parents[1] / "dist" / "PBS-Controller.exe"
+        if not helper.is_file():
+            raise RuntimeError("Build the Windows executable to use SSH password sign-in when running from source.")
+        args.extend(["-o", "BatchMode=no", "-o", "PreferredAuthentications=password",
+                     "-o", "PasswordAuthentication=yes", "-o", "NumberOfPasswordPrompts=1",
+                     "-o", "StdinNull=no", "-o", "ControlPath=none"])
+        env = {**os.environ, "SSH_ASKPASS": str(helper), "SSH_ASKPASS_REQUIRE": "force",
+               "PBS_CONTROLLER_ASKPASS": "1"}
+        env.pop("SSH_ASKPASS_PROMPT", None)
     args.extend(["--", dest])
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
-        args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE, creationflags=flags,
+        args, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags, env=env,
     )
     tunnel = Tunnel(proc)
+    if payload is not None:
+        try:
+            with proc.stdin as source:
+                source.write(payload)
+        except BrokenPipeError:
+            pass  # Read OpenSSH's diagnostic below if it already exited.
+        except OSError:
+            tunnel.close()
+            raise
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         if stopping is not None and stopping.is_set():
@@ -225,7 +323,9 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
                     "The server's SSH identity no longer matches the trusted key. "
                     "Ask the PBS administrator to check the server identity, or select a different server."
                 )
-            raise RuntimeError("SSH could not connect. Check the address, username and private key.\n\n" + detail)
+            if password is not None and "permission denied" in detail.casefold():
+                raise AuthenticationError("SSH rejected the sign-in. Check the username and SSH password.\n\n" + detail)
+            raise RuntimeError("SSH could not connect. Check the address and your SSH sign-in details.\n\n" + detail)
         connection = HTTPConnection("127.0.0.1", local_port, timeout=0.3)
         try:
             connection.request("GET", "/healthz")
@@ -242,10 +342,11 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
 
 
 class TunnelSupervisor:
-    def __init__(self, settings: dict, port: int):
+    def __init__(self, settings: dict, port: int, password: str | None = None):
         self.settings, self.port = settings, port
+        self.password = password
         self.stopping = threading.Event()
-        self.tunnel = start_tunnel(settings, port)
+        self.tunnel = start_tunnel(settings, port, password=password)
         self.worker = threading.Thread(target=self._supervise, name="ssh-supervisor", daemon=True)
         self.worker.start()
 
@@ -264,8 +365,10 @@ class TunnelSupervisor:
                 if self.stopping.wait(backoff):
                     break
                 try:
-                    self.tunnel = start_tunnel(self.settings, self.port, self.stopping)
+                    self.tunnel = start_tunnel(self.settings, self.port, self.stopping, password=self.password)
                     connected_at = time.monotonic()
+                except AuthenticationError:
+                    break  # A saved password may have changed. Avoid repeated rejected attempts.
                 except (RuntimeError, OSError):
                     pass  # Existing page polling recovers when SSH/controller returns.
                 backoff = min(30, backoff * 2)
@@ -278,33 +381,64 @@ class TunnelSupervisor:
         self.worker.join()
 
 
-def remember_token(window, url: str, settings: dict) -> None:
+def read_credential(target: str) -> str | None:
     from win32ctypes.pywin32 import pywintypes, win32cred
 
+    try:
+        stored = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)
+        return stored["CredentialBlob"].decode("utf-16-le") if stored else None
+    except (pywintypes.error, UnicodeDecodeError):
+        return None
+
+
+def write_credential(target: str, username: str, secret: str) -> bool:
+    from win32ctypes.pywin32 import pywintypes, win32cred
+
+    try:
+        win32cred.CredWrite({
+            "Type": win32cred.CRED_TYPE_GENERIC,
+            "TargetName": target,
+            "UserName": username,
+            "CredentialBlob": secret,
+            "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
+        })
+    except pywintypes.error:
+        return False
+    return True
+
+
+def ssh_password_target(settings: dict) -> str:
+    return f"PBS Controller SSH:{settings['user']}@{settings['host'].casefold()}:{settings['ssh_port']}"
+
+
+def save_connection(connection: Connection) -> None:
+    from win32ctypes.pywin32 import pywintypes, win32cred
+
+    settings = connection.settings
+    target = ssh_password_target(settings)
+    if settings["remember_password"] and connection.password is not None:
+        if not write_credential(target, settings["user"], connection.password):
+            settings["remember_password"] = False
+            message("PBS Controller", "Connected, but Windows Credential Manager could not save the SSH password.")
+    else:
+        try:
+            win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC)
+        except pywintypes.error as exc:
+            if exc.winerror != 1168:  # ERROR_NOT_FOUND
+                message("PBS Controller", "Connected, but Windows Credential Manager could not remove the saved SSH password.")
+    save_config(settings)
+
+
+def remember_token(window, url: str, settings: dict) -> None:
     target = (f"PBS Controller:{settings['user']}@{settings['host'].casefold()}:"
               f"{settings['ssh_port']}/{settings['remote_port']}")
-    credential_type = win32cred.CRED_TYPE_GENERIC
-    try:
-        stored = win32cred.CredRead(target, credential_type)
-        saved = stored["CredentialBlob"].decode("utf-16-le") if stored else ""
-    except (pywintypes.error, UnicodeDecodeError):
-        saved = ""
+    saved = read_credential(target) or ""
 
     def save_controller_token(token: str) -> bool:
         if (window.get_current_url() not in (url, url + "/") or not isinstance(token, str)
                 or not 32 <= len(token) <= 1024 or not token.isascii() or not token.isprintable()):
             return False
-        try:
-            win32cred.CredWrite({
-                "Type": credential_type,
-                "TargetName": target,
-                "UserName": settings["user"],
-                "CredentialBlob": token,
-                "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
-            })
-        except pywintypes.error:
-            return False
-        return True
+        return write_credential(target, settings["user"], token)
 
     def attach_to_dashboard() -> None:
         if window.get_current_url() not in (url, url + "/"):
@@ -340,23 +474,42 @@ def remember_token(window, url: str, settings: dict) -> None:
     window.events.loaded += attach_to_dashboard
 
 
-def main() -> None:
+def main(edit: bool = False) -> None:
     supervisor = None
     try:
-        config = load_config()
+        connection = load_config(edit)
         while supervisor is None:
             try:
                 port = free_local_port()
-                supervisor = TunnelSupervisor(config, port)
+                supervisor = TunnelSupervisor(connection.settings, port, connection.password)
             except (RuntimeError, OSError) as exc:
-                config = ask_config(config, str(exc))
+                connection = ask_config(connection.settings, str(exc))
+        if connection.changed:
+            try:
+                save_connection(connection)
+            except OSError:
+                message("PBS Controller", "Connected, but the connection settings could not be saved.")
         url = f"http://127.0.0.1:{port}"
         window = webview.create_window(
             "PBS Controller", url,
             width=1270, height=900, min_size=(800, 560),
         )
-        remember_token(window, url, config)
-        webview.start(gui="edgechromium", debug=False)
+        remember_token(window, url, connection.settings)
+
+        def edit_connection() -> None:
+            launch = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                launch.append(__file__)
+            try:
+                subprocess.Popen([*launch, "--settings"], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as exc:
+                message("PBS Controller", f"Could not open connection settings.\n\n{exc}")
+            else:
+                window.destroy()
+
+        menu = webview.menu.Menu("Connection", [webview.menu.MenuAction("Reconnect with different settings…", edit_connection)])
+        webview.start(gui="edgechromium", debug=False, menu=[menu])
     except Exception as exc:
         message("PBS Controller", str(exc))
     finally:
@@ -365,4 +518,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get("PBS_CONTROLLER_ASKPASS") == "1":
+        raise SystemExit(askpass())
+    main(edit="--settings" in sys.argv[1:])
