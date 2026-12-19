@@ -18,6 +18,7 @@ CONTROL_UNITS=(pbs-controller-control.socket pbs-controller-control@.service)
 SERVICE=pbs-controller.service
 UNIT=$UNIT_DIR/$SERVICE
 CONFIG=$ENV_DIR/controller.env
+SUDOERS=/etc/sudoers.d/pbs-controller
 mode=${1:-manual}
 case "$mode" in
   manual|--first-install|--repair) ;;
@@ -186,27 +187,60 @@ fi
 mv -- "$staging/server" "$APP/server"
 new_server=1
 install -m 0644 -o root -g root "$SRC/deploy/control.sh" "$APP/control.sh"
-for unit in pbs-truenas-backup.service "${CONTROL_UNITS[@]}" pbs-controller.service; do
-  if [[ "$mode" == --repair && "$unit" == pbs-truenas-backup.service && -f "$UNIT_DIR/$unit" ]]; then
-    continue
+install_backup_unit() {
+  local shipped="$SRC/deploy/pbs-truenas-backup.service" installed="$UNIT_DIR/pbs-truenas-backup.service"
+  if [[ "$mode" == manual && ( -e "$installed" || -L "$installed" ) ]]; then
+    if [[ -L "$installed" || ! -f "$installed" ]] || ! cmp -s "$shipped" "$installed"; then
+      echo "Warning: keeping local $installed. Review the shipped unit at $shipped." >&2
+      return 0
+    fi
+  elif [[ "$mode" == --repair && -f "$installed" ]]; then
+    return 0
   fi
+  install -m 0644 -o root -g root "$shipped" "$installed"
+}
+
+cleanup_legacy() {
+  local path
+  if [[ -e "$SUDOERS" || -L "$SUDOERS" ]]; then
+    if [[ -f "$SUDOERS" && ! -L "$SUDOERS" ]] && cmp -s "$SUDOERS" - <<'EOF'
+pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block pbs-truenas-backup.service, /usr/bin/systemctl stop --no-block pbs-truenas-backup.service
+EOF
+    then
+      rm -- "$SUDOERS"
+    else
+      echo "Warning: keeping $SUDOERS. Review local sudo permissions." >&2
+    fi
+  fi
+  for path in "$APP/venv" "$APP/controller" "$APP/web"; do
+    if [[ ! -L "$APP" && -d "$path" && ! -L "$path" ]]; then
+      rm -rf -- "$path"
+    fi
+  done
+}
+
+install_backup_unit
+for unit in "${CONTROL_UNITS[@]}" pbs-controller.service; do
   install -m 0644 -o root -g root "$SRC/deploy/$unit" "$UNIT_DIR/$unit"
 done
 
 systemctl daemon-reload
 if [[ "$mode" == --repair ]]; then
   systemctl reset-failed "$SERVICE" "${CONTROL_UNITS[0]}" || true
-  systemctl restart "$SERVICE"
-  if ! "$APP/server/pbs-api" --wait-ready || ! systemctl is-active --quiet "$SERVICE"; then
-    echo "The repaired service failed its local health check on port 8765." >&2
-    exit 1
-  fi
-  systemctl enable "$SERVICE"
-  rollback=0
 else
   systemctl enable "$SERVICE"
-  systemctl restart "$SERVICE" || exit 44
 fi
+if ! systemctl restart "$SERVICE" || ! "$APP/server/pbs-api" --wait-ready ||
+   ! systemctl is-active --quiet "$SERVICE"; then
+  echo "Controller restart or local API health check failed on port 8765." >&2
+  if [[ "$mode" == --repair ]]; then exit 1; fi
+  exit 44
+fi
+if [[ "$mode" == --repair ]]; then
+  systemctl enable "$SERVICE"
+  rollback=0
+fi
+if [[ "$mode" != --first-install ]]; then cleanup_legacy; fi
 if [[ "$mode" != manual ]]; then
   sed -n 's/^PBS_CONTROLLER_TOKEN=/PBS_PAIRING=/p' "$ENV_DIR/controller.env" >&3
   exit 0
