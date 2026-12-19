@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from controller.core import BusyError, Controller, START_GRACE_SECONDS, iso
+from controller.core import BusyError, Controller, INITIAL_TAIL, MAX_LOG_CHUNK, START_GRACE_SECONDS, iso
 
 
 class ControllerTests(unittest.TestCase):
@@ -63,7 +63,7 @@ class ControllerTests(unittest.TestCase):
                     self.invocation_started = self.now + 0.25
             if "stop" in argv:
                 self.assertEqual(self.controller._last()["status"], "stopping")
-                self.assertEqual(argv, ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "--no-block", self.controller.unit])
+                self.assertEqual(argv, ["stop"])
                 if self.stop_error:
                     raise RuntimeError(self.stop_error)
                 self.active = "inactive"
@@ -76,6 +76,7 @@ class ControllerTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout="")
 
         self.controller._command = command
+        self.controller._control = lambda action: self.controller._command([action])
 
     @staticmethod
     def stamp(ts):
@@ -92,6 +93,13 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.status()["run"]["status"], "completed")
         self.assertEqual(self.controller.history()[0]["exit_code"], 0)
 
+    def test_control_rejects_other_units_and_actions_before_connecting(self):
+        with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+            Controller._control(self.controller, "restart")
+        self.controller.unit = "different.service"
+        with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+            Controller._control(self.controller, "start")
+
     def test_stop_marks_interrupted(self):
         self.controller.start()
         self.controller.status()
@@ -103,12 +111,12 @@ class ControllerTests(unittest.TestCase):
 
     def test_stop_command_failure_restores_running_and_surfaces_error(self):
         self.controller.start()
-        self.stop_error = "sudo denied"
-        with self.assertRaisesRegex(RuntimeError, "sudo denied"):
+        self.stop_error = "control denied"
+        with self.assertRaisesRegex(RuntimeError, "control denied"):
             self.controller.stop()
         run = self.controller.status()["run"]
         self.assertEqual(run["status"], "running")
-        self.assertIn("Stop request failed: sudo denied", run["message"])
+        self.assertIn("Stop request failed: control denied", run["message"])
         self.assertIsNone(run["finished_at"])
 
     def test_stop_preserves_exit_that_already_happened(self):
@@ -361,6 +369,83 @@ class ControllerTests(unittest.TestCase):
         rotated = self.controller.log_chunk(second["offset"], first["file_id"])
         self.assertTrue(rotated["reset"])
         self.assertEqual(rotated["text"], "fresh\n")
+
+    def test_log_utf8_chunk_boundary(self):
+        for char in ("é", "雪", "𐍈"):
+            for split in range(1, len(char.encode())):
+                with self.subTest(char=char, split=split):
+                    prefix = "a" * (MAX_LOG_CHUNK - split)
+                    original = prefix + char + " end"
+                    raw = original.encode()
+                    self.log.write_bytes(raw)
+                    first = self.controller.log_chunk(0)
+                    self.assertEqual(first["offset"], len(prefix))
+                    self.assertTrue(first["more"])
+                    second = self.controller.log_chunk(first["offset"], first["file_id"])
+                    self.assertEqual(second["offset"], len(raw))
+                    self.assertFalse(second["more"])
+                    self.assertEqual(first["text"], raw[:first["offset"]].decode())
+                    self.assertEqual(second["text"], raw[first["offset"]:].decode())
+                    self.assertEqual(first["text"] + second["text"], original)
+
+    def test_log_utf8_tail_start(self):
+        raw = "old𐍈".encode() + b"x" * (INITIAL_TAIL - 3)
+        self.log.write_bytes(raw)
+        for offset in (None, len(raw) + 1):
+            with self.subTest(offset=offset):
+                chunk = self.controller.log_chunk(offset)
+                self.assertEqual(chunk["reset"], offset is not None)
+                self.assertTrue(chunk["text"].startswith("x"))
+                self.assertNotIn("\ufffd", chunk["text"])
+                self.assertEqual(chunk["text"], raw[len("old𐍈".encode()):chunk["offset"]].decode())
+                self.assertTrue(chunk["more"])
+
+    def test_log_utf8_explicit_offsets_inside_character(self):
+        for char in ("é", "€", "𐍈"):
+            encoded = char.encode()
+            raw = b"a" + encoded + "rest é".encode()
+            self.log.write_bytes(raw)
+            for offset in range(2, 1 + len(encoded)):
+                with self.subTest(char=char, offset=offset):
+                    chunk = self.controller.log_chunk(offset)
+                    self.assertNotIn("\ufffd", chunk["text"])
+                    self.assertEqual(chunk["text"], "rest é")
+                    self.assertEqual(chunk["offset"], len(raw))
+                    eof = self.controller.log_chunk(chunk["offset"], chunk["file_id"])
+                    self.assertEqual((eof["text"], eof["offset"]), ("", len(raw)))
+
+    def test_log_utf8_stored_offset_inside_character(self):
+        encoded = "€".encode()
+        self.log.write_bytes(b"a" + encoded[:1])
+        self.controller.start()
+        with self.log.open("ab") as stream:
+            stream.write(encoded[1:] + "𐍈".encode()[:1])
+        chunk = self.controller.log_chunk(None)
+        self.assertEqual((chunk["text"], chunk["offset"]), ("", 1 + len(encoded)))
+
+    def test_log_utf8_incomplete_eof(self):
+        char = "𐍈".encode()
+        self.log.write_bytes(b"ok" + char[:3])
+        first = self.controller.log_chunk(0)
+        self.assertEqual(first["text"], "ok")
+        self.assertEqual(first["offset"], 2)
+        self.assertFalse(first["more"])
+        pending = self.controller.log_chunk(first["offset"], first["file_id"])
+        self.assertEqual(pending["text"], "")
+        self.assertEqual(pending["offset"], 2)
+        self.assertFalse(pending["more"])
+        with self.log.open("ab") as stream:
+            stream.write(char[3:])
+        final = self.controller.log_chunk(pending["offset"], pending["file_id"])
+        self.assertEqual(final["text"], "𐍈")
+        self.assertEqual(final["offset"], 2 + len(char))
+        self.assertFalse(final["more"])
+
+    def test_log_invalid_utf8(self):
+        self.log.write_bytes(b"a\xffb")
+        chunk = self.controller.log_chunk(0)
+        self.assertEqual(chunk["text"], "a\ufffdb")
+        self.assertEqual(chunk["offset"], 3)
 
     def test_recent_log_only(self):
         self.controller.start()

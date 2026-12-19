@@ -1,0 +1,9 @@
+[Unit]
+Description=PBS Controller backup control socket
+
+[Socket]
+ListenStream=/run/pbs-controller-control.sock
+SocketGroup=pbs-controller
+SocketMode=0660
+Accept=yes
+RemoveOnStop=yes

@@ -5,7 +5,6 @@ import asyncio
 import logging
 import os
 import secrets
-import sqlite3
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -51,7 +50,7 @@ def create_app(controller: Controller | None = None, token: str | None = None) -
             while not stopping.is_set():
                 try:
                     engine.reconcile()
-                except (RuntimeError, OSError, sqlite3.Error):
+                except Exception:
                     logging.getLogger(__name__).exception("History reconciliation failed; will retry")
                 stopping.wait(RECONCILE_INTERVAL_SECONDS)
 

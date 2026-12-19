@@ -2,6 +2,8 @@
 Description=PBS Controller API and web interface
 Wants=network-online.target
 After=network-online.target
+Requires=pbs-controller-control.socket
+After=pbs-controller-control.socket
 # Retain the backup's exit metadata while the controller is active.
 # Ordering alone does not start the backup.
 After=pbs-truenas-backup.service
@@ -12,7 +14,8 @@ User=pbs-controller
 Group=pbs-controller
 WorkingDirectory=/opt/pbs-controller
 EnvironmentFile=/etc/pbs-controller/controller.env
-ExecStart=/opt/pbs-controller/venv/bin/uvicorn controller.api:app --host 127.0.0.1 --port 8765 --workers 1
+ExecStart=/opt/pbs-controller/server/pbs-api
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=3
 UMask=0027

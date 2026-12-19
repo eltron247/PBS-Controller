@@ -1,8 +1,10 @@
 """Narrow, testable adapter for one systemd-managed PBS ingest job."""
 from __future__ import annotations
 
+import codecs
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -57,13 +59,11 @@ class Controller:
         db_path: str = "/var/lib/pbs-controller/history.sqlite3",
         unit: str = UNIT,
         systemctl: str = SYSTEMCTL,
-        sudo: str = "/usr/bin/sudo",
     ) -> None:
         self.log_path = Path(log_path)
         self.db_path = Path(db_path)
         self.unit = unit
         self.systemctl = systemctl
-        self.sudo = sudo
         self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
@@ -114,9 +114,12 @@ class Controller:
             )
 
     def _command(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        # Host systemctl must use PBS libraries, not PyInstaller's bundled ones.
+        env = os.environ.copy()
+        env.pop("LD_LIBRARY_PATH", None)
         try:
             result = subprocess.run(
-                argv, capture_output=True, text=True, timeout=12, check=False
+                argv, capture_output=True, text=True, timeout=12, check=False, env=env
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"Could not contact systemd: {exc}") from exc
@@ -124,6 +127,20 @@ class Controller:
             detail = (result.stderr or result.stdout).strip()[:500]
             raise RuntimeError(detail or f"Command failed with status {result.returncode}")
         return result
+
+    def _control(self, action: str) -> None:
+        if action not in ("start", "stop") or self.unit != UNIT:
+            raise RuntimeError("Unsupported backup control request")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(12)
+                client.connect("/run/pbs-controller-control.sock")
+                client.sendall((action + "\n").encode("ascii"))
+                with client.makefile("rb") as reply:
+                    if reply.readline(16) != b"OK\n":
+                        raise RuntimeError(f"systemd rejected backup {action}. Check the control service journal.")
+        except OSError as exc:
+            raise RuntimeError(f"Cannot reach the backup control socket: {exc}") from exc
 
     def _unit_state(self) -> dict[str, Any]:
         keys = (
@@ -282,9 +299,7 @@ class Controller:
                 )
                 run_id = cursor.lastrowid
             try:
-                self._command(
-                    [self.sudo, "-n", self.systemctl, "start", "--no-block", self.unit]
-                )
+                self._control("start")
             except RuntimeError as exc:
                 self._update(
                     run_id, status="failed", finished=time.time(), message=str(exc)
@@ -302,7 +317,7 @@ class Controller:
             if tracked:
                 self._update(last["id"], status="stopping", stop_requested=time.time(), message=None)
             try:
-                self._command([self.sudo, "-n", self.systemctl, "stop", "--no-block", self.unit])
+                self._control("stop")
             except RuntimeError as exc:
                 if tracked:
                     self._update(last["id"], status=last["status"], stop_requested=None,
@@ -351,9 +366,21 @@ class Controller:
                 offset = max(0, offset)
                 file.seek(offset)
                 data = file.read(MAX_LOG_CHUNK)
+                # A nonzero offset can land inside a UTF-8 character.
+                if offset:
+                    skip = 0
+                    for byte in data[:3]:
+                        if byte & 0xC0 != 0x80:
+                            break
+                        skip += 1
+                    offset += skip
+                    data = data[skip:]
+                # Non-final decoding leaves an incomplete suffix for the next poll.
+                # At EOF, wait for an append instead of requesting an immediate retry.
+                text, consumed = codecs.utf_8_decode(data, "replace", False)
                 return {
-                    "text": data.decode("utf-8", errors="replace"),
-                    "offset": offset + len(data),
+                    "text": text,
+                    "offset": offset + consumed,
                     "file_id": actual_id,
                     "size": size,
                     "reset": reset,
