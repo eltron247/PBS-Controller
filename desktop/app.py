@@ -22,6 +22,7 @@ import webview
 
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PBS-Controller"
 CONFIG = CONFIG_DIR / "config.json"
+KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 DEFAULTS = {
     "host": "pbs",
     "user": "pbs-tunnel",
@@ -212,7 +213,7 @@ def load_config(edit: bool = False) -> Connection:
 def validate_config(settings: dict) -> None:
     host, user = settings.get("host", ""), settings.get("user", "")
     if (not isinstance(host, str) or not isinstance(user, str) or not host or not user
-            or host.startswith("-") or user.startswith("-")
+            or not re.fullmatch(r"[A-Za-z0-9_:.-]+", host) or host.startswith("-") or user.startswith("-")
             or "@" in host + user or any(c.isspace() or ord(c) < 32 or c == "\x7f" for c in host + user)):
         raise ValueError("Enter a valid PBS hostname or IP and SSH username.")
     if not isinstance(settings.get("identity_file", ""), str):
@@ -301,17 +302,89 @@ class Tunnel:
         self.proc.stderr.close()
 
 
+def confirm_host_key(host: str, port: int, fingerprints: list[str]) -> bool:
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        return messagebox.askyesno(
+            "Verify PBS SSH host keys",
+            f"Server: {host}   Port: {port}\n\n" + "\n".join(fingerprints)
+            + "\n\nCompare EVERY fingerprint on the PBS console using:\n"
+              "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n"
+              "For RSA or ECDSA replace ed25519 with rsa or ecdsa.\n"
+              "If any key differs or cannot be verified, choose No.\n\nTrust all these keys?",
+            default=messagebox.NO, parent=root,
+        )
+    finally:
+        root.destroy()
+
+
+def host_key_tool(args: list[str], data: bytes = b"") -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(args, input=data, capture_output=True, timeout=12,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Cannot verify SSH host keys with {args[0]}: {exc}") from exc
+
+
+def ensure_host_key(host: str, port: int) -> None:
+    target = host if port == 22 else f"[{host}]:{port}"
+    if KNOWN_HOSTS.exists():
+        lookup = host_key_tool(["ssh-keygen", "-F", target, "-f", str(KNOWN_HOSTS)])
+        if lookup.returncode == 0:
+            return
+        if lookup.returncode != 1 or lookup.stderr:
+            raise RuntimeError(f"Cannot check SSH host keys in {KNOWN_HOSTS}.")
+
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("SSH host key missing. Reopen the launcher to verify the server.")
+
+    scan = host_key_tool(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519,ecdsa,rsa", host])
+    if scan.returncode or not scan.stdout.strip():
+        raise RuntimeError(f"No SSH host keys obtained from {host} port {port}. Check the address and SSH service.")
+
+    entries, fingerprints = [], []
+    for line in scan.stdout.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith(b"#"):
+            continue
+        # Never copy a scanner-supplied host pattern or comment into known_hosts or the dialog.
+        if len(fields) != 3 or not re.fullmatch(rb"ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)", fields[1]):
+            raise RuntimeError("Invalid SSH host key scan.")
+        key = b" ".join(fields[1:]) + b"\n"
+        result = host_key_tool(["ssh-keygen", "-E", "sha256", "-lf", "-"], key)
+        if result.returncode or not re.fullmatch(rb"\d+ SHA256:[A-Za-z0-9+/]{43} .*\([A-Z0-9]+\)", result.stdout.strip()):
+            raise RuntimeError("Could not verify an SSH host key fingerprint.")
+        entries.append(target.encode("ascii") + b" " + key)
+        fingerprints.append(result.stdout.strip().decode("ascii"))
+    if not entries:
+        raise RuntimeError("No SSH host keys found.")
+    if confirm_host_key(host, port, fingerprints) is not True:
+        raise RuntimeError("SSH host keys were not confirmed. Connection cancelled.")
+    KNOWN_HOSTS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with KNOWN_HOSTS.open("ab") as stream:
+        stream.write(b"\n" + b"".join(entries))
+
+
 def ssh_parameters(settings: dict, options: list[str], password: str | None, command: str | None):
     ssh = shutil.which("ssh.exe") or shutil.which("ssh")
     if not ssh:
         raise RuntimeError("Windows OpenSSH client not found on PATH. Install the Windows OpenSSH Client.")
-    dest = settings["user"] + "@" + settings["host"]
+    validate_config(settings)
+    host, port = settings["host"].lower(), settings["ssh_port"]
+    ensure_host_key(host, port)
+    dest = settings["user"] + "@" + host
     args = [
-        ssh, "-T",
-        "-o", "StrictHostKeyChecking=accept-new",
+        ssh, "-T", "-F", "none",
+        "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=none",
+        "-o", f'UserKnownHostsFile="{KNOWN_HOSTS.as_posix()}"',
+        "-o", "UpdateHostKeys=no",
         "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
-        "-p", str(settings["ssh_port"]),
+        "-p", str(port),
         *options,
     ]
     env = None

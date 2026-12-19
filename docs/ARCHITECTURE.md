@@ -43,6 +43,10 @@ Each row records the observed `InvocationID` and `ExecMainStartTimestamp`. An un
 
 `finished_at` uses the matching invocation's `ExecMainExitTimestamp`, never the next poll time. Realtime timestamps use the microsecond UTC format from [`systemctl --timestamp=us+utc`](https://www.freedesktop.org/software/systemd/man/252/systemctl.html#--timestamp=). `ExecMainCode=1` exposes `exit_code`; codes 2/3 expose `signal` and `signal_name` (for example, SIGTERM), with `exit_code` null. Both the status card and history render this distinction.
 
+Before every SSH launch, including setup, repair and reconnect, the Windows wrapper checks the user’s `~/.ssh/known_hosts` with `ssh-keygen -F` (using `[host]:port` off port 22). For an unknown destination the main thread runs a bounded `ssh-keyscan` and displays each `ssh-keygen -lf` SHA256 fingerprint for comparison on the PBS console. Only explicit confirmation saves the keys. A failed scan or refusal stops the connection. The supervisor never opens a dialog and cannot reconnect without a saved pin.
+
+The launcher uses the literal hostname and port, bypassing SSH configuration files (`-F none`) so aliases and connection sharing cannot redirect verification. It specifies the same user file, disables global key sources and automatic key updates, and requires `StrictHostKeyChecking=yes`. OpenSSH rejects changed keys before authentication.
+
 The Windows wrapper drains SSH stderr continuously into a bounded 64-KiB tail. A supervisor retries an exited tunnel on the same local port with exponential backoff (1–30 seconds), resetting after a stable connection. Shutdown closes the tunnel and worker. Config prompts and saved settings share host/user/port validation, and SSH receives `--` before its destination. Prefer a restricted tunnel-only account; root configurations remain supported.
 
 The controller cannot detect a legacy `nohup` run that bypasses systemd. **All new starts must use the same systemd unit** for reliable duplicate protection. The unit-local `flock` invocation is not a lock shared with legacy nohup calls.

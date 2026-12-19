@@ -26,6 +26,14 @@ jobs:
       - run: python -m compileall -q controller desktop
       - run: bash -n deploy/install-pbs.sh && bash -n deploy/control.sh
         if: runner.os == 'Linux'
+      - name: Verify SSH host pinning and changed-key rejection
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          python -m tests.verify_hostkey
   offline-server:
     runs-on: ubuntu-22.04
     steps:

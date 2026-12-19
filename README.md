@@ -48,11 +48,19 @@ Prefer a dedicated `pbs-tunnel` SSH account and key restricted to forwarding to 
 
 Open the latest successful [Controller CI run on `main`](https://github.com/eltron247/PBS-Controller/actions/workflows/ci.yml?query=branch%3Amain), download `PBS-Controller-Windows` under **Artifacts**, and extract the ZIP. Double-click `PBS-Controller.exe` to open the app. The EXE bundles Python and the desktop dependencies. Windows OpenSSH and the WebView2 Runtime are required.
 
-On the first run, enter your PBS hostname and SSH username, then enter your **SSH password** or leave it blank to use an SSH key or agent. Select **Remember SSH password** to reuse it on later launches. Windows Credential Manager stores the password after a successful connection. If the connection fails, the app reopens the form so you can correct your settings. You can also reopen it from **Connection → Reconnect with different settings**.
+Enter the actual PBS hostname or IP address and SSH username. The launcher skips SSH configuration files, so SSH aliases and custom configuration settings do not apply. Prefer an SSH key or agent and leave **SSH password** blank. Password sign-in is a fallback if the server allows it. **Remember SSH password** saves the password in Windows Credential Manager after a successful connection. Avoid saving a root password. If the connection fails, the app reopens the settings form. You can also use **Connection → Reconnect with different settings**.
 
-The app remembers your connection settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. The SSH server must allow password authentication for the account if you sign in with a password.
+For a new host and port, the launcher shows the SSH key types and SHA256 fingerprints before signing in. On the PBS console, run the commands for all displayed key types.
 
-For a new server, use `root`, keep **Controller port** at **8765**, and leave **Start or offer to install or repair the controller** checked. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The EXE includes the Linux runtime for x86-64 PBS (Debian 12 or newer). Root setup and backup control work without internet, sudo or system Python on PBS. The existing executable `/usr/local/sbin/truenas-backup.sh` is required. Wait for any existing transfer to finish first.
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
+ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub
+```
+
+Check the host and port, then compare every SHA256 fingerprint by key type. Leave **No** selected if any fingerprint differs or cannot be verified. **Yes** saves the keys in `~/.ssh/known_hosts` for the launcher and manual OpenSSH connections. Known hosts need no prompt. OpenSSH refuses a changed key. Verify the change independently with the PBS administrator before updating the saved keys.
+
+For a new installation, use an SSH key for `root` or an administrator with passwordless sudo for the setup and service commands. Keep **Controller port** at **8765** and check **Start or offer to install or repair the controller**. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The EXE includes the Linux runtime for x86-64 PBS (Debian 12 or newer). Root setup and backup control work without internet, sudo or system Python on PBS. The existing executable `/usr/local/sbin/truenas-backup.sh` is required. Wait for any existing transfer to finish first.
 
 If the controller fails to start or stays unreachable after startup, review the host in **Repair PBS Controller?** and choose **Yes** to reinstall the bundled service. Repair checks for an active backup, preserves the backup script, log, history and valid pairing token, and verifies authenticated status before opening the dashboard.
 
@@ -85,7 +93,7 @@ History is reconciled every second while the API runs, even without connected cl
 
 For upgrades, repeat the manual installation with the new offline archive. This replaces the bundled runtime and restarts the controller, preserving the token and history. A running backup continues under its separate unit.
 
-The existing log file is preserved and appended to. If you configure log rotation, use `create 0640 root pbs-controller` and ensure the controller account can read new log files. Check log size periodically.
+The existing log file is preserved and appended to. Prefer rotating between runs. If rotation must occur during a run, use logrotate with `copytruncate`. A few lines can be lost between copying and truncating. The backup unit uses `StandardOutput=append:` and systemd keeps the file handle open for the whole run. Renaming the active file would send further output to the rotated file and reset the controller’s byte offsets at the original path. Check log size periodically.
 
 ## Security / constraints
 

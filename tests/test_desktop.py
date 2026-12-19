@@ -1,5 +1,8 @@
 """SSH lifecycle tests use stdlib fakes and never open a desktop window."""
+import ast
 import io
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
@@ -12,10 +15,18 @@ with patch.dict(sys.modules, {"webview": Mock()}):
 
 
 class DesktopTests(unittest.TestCase):
+    def known_host(self):
+        # These lifecycle tests fake Popen, which subprocess.run also uses.
+        self.enterContext(patch.object(desktop, "KNOWN_HOSTS", Path(__file__), create=True))
+        return patch.object(desktop.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))
+
     def test_root_install_does_not_need_package_tools_or_sudo(self):
         command = desktop.install_command(b"bundle", root=True)
         script = (Path(__file__).resolve().parents[1] / "deploy" / "install-pbs.sh").read_text()
-        for dependency in ("sudo", "apt-get", "pip ", "python3", "curl ", "wget "):
+        # Legacy sudoers cleanup mentions sudo in a warning without executing it.
+        self.assertNotIn("sudo", command)
+        self.assertNotRegex(script.replace("Review local sudo permissions.", ""), r"\bsudo\b")
+        for dependency in ("apt-get", "pip ", "python3", "curl ", "wget "):
             self.assertNotIn(dependency, command + script)
         self.assertIn("server/pbs-api", script)
         self.assertIn("--first-install", command)
@@ -38,7 +49,7 @@ class DesktopTests(unittest.TestCase):
         proc.poll.return_value = None
         connection = Mock()
         connection.getresponse.return_value = Mock(status=200)
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc) as popen, \
                 patch.object(desktop, "HTTPConnection", return_value=connection):
             tunnel = desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
@@ -46,7 +57,7 @@ class DesktopTests(unittest.TestCase):
         args = popen.call_args.args[0]
         self.assertEqual(args[-2:], ["--", "pbs-tunnel@pbs"])
         self.assertIn("127.0.0.1:12345:127.0.0.1:8765", args)
-        self.assertIn("StrictHostKeyChecking=accept-new", args)
+        self.assertIn("StrictHostKeyChecking=yes", args)
         self.assertIn("BatchMode=yes", args)
 
     def test_password_goes_to_askpass_over_stdin(self):
@@ -55,7 +66,7 @@ class DesktopTests(unittest.TestCase):
         connection = Mock()
         connection.getresponse.return_value = Mock(status=200)
         password = " a test password! "
-        with patch.object(sys, "frozen", True, create=True), \
+        with self.known_host(), patch.object(sys, "frozen", True, create=True), \
                 patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc) as popen, \
                 patch.object(desktop, "HTTPConnection", return_value=connection):
@@ -63,7 +74,7 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(tunnel.close)
         args = popen.call_args.args[0]
         self.assertIn("PreferredAuthentications=password", args)
-        self.assertIn("StrictHostKeyChecking=accept-new", args)
+        self.assertIn("StrictHostKeyChecking=yes", args)
         self.assertNotIn(password, args)
         self.assertNotIn(password, popen.call_args.kwargs["env"].values())
         self.assertEqual(popen.call_args.kwargs["env"]["SSH_ASKPASS_REQUIRE"], "force")
@@ -78,7 +89,7 @@ class DesktopTests(unittest.TestCase):
             Mock(status=503),
             Mock(status=200),
         ]
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc), \
                 patch.object(desktop, "HTTPConnection", return_value=connection) as connect, \
                 patch.object(desktop.time, "sleep"):
@@ -92,7 +103,7 @@ class DesktopTests(unittest.TestCase):
     def test_startup_failure_includes_drained_stderr_tail(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"host key verification failed")))
         proc.poll.return_value = 255
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc):
             with self.assertRaisesRegex(RuntimeError, "host key verification failed"):
                 desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
@@ -102,7 +113,7 @@ class DesktopTests(unittest.TestCase):
         detail = b"ssh: connect to host pbs port 22: Connection refused\n"
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(detail)))
         proc.poll.return_value = 255
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc):
             with self.assertRaisesRegex(RuntimeError, "Windows could not connect to SSH on pbs port 22"):
                 desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
@@ -114,7 +125,7 @@ class DesktopTests(unittest.TestCase):
         connection = Mock()
         connection.getresponse.side_effect = desktop.HTTPException("Connection closed")
         settings = {**desktop.DEFAULTS, "remote_port": 8766}
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc), \
                 patch.object(desktop, "HTTPConnection", return_value=connection), \
                 patch.object(desktop.time, "monotonic", side_effect=(0, 0, 13)), \
@@ -287,7 +298,7 @@ class DesktopTests(unittest.TestCase):
     def test_changed_host_key_surfaces_as_a_connection_error(self):
         proc = Mock(stderr=io.BufferedReader(io.BytesIO(b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")))
         proc.poll.return_value = 255
-        with patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
+        with self.known_host(), patch.object(desktop.shutil, "which", return_value="ssh.exe"), \
                 patch.object(desktop.subprocess, "Popen", return_value=proc):
             with self.assertRaisesRegex(RuntimeError, "no longer matches the trusted key"):
                 desktop.start_tunnel(dict(desktop.DEFAULTS), 12345)
@@ -417,6 +428,249 @@ class DesktopTests(unittest.TestCase):
         )
         self.assertEqual(credential_api.CredWrite.call_args.args[0]["CredentialBlob"], token)
         credential_api.CredWrite.assert_called_once()
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class HostTrustTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pins = directory / "profile with spaces" / "known_hosts"
+        self.enterContext(patch.object(desktop, "KNOWN_HOSTS", self.pins, create=True))
+        self.dialog = self.enterContext(patch.object(desktop, "confirm_host_key", create=True, return_value=False))
+        self.enterContext(patch.object(sys, "frozen", True, create=True))
+        self.enterContext(patch.object(desktop.shutil, "which", return_value="ssh.exe"))
+        self.enterContext(patch.object(desktop, "server_payload", return_value=b"bundle"))
+        http = self.enterContext(patch.object(desktop, "HTTPConnection"))
+        http.return_value.getresponse.return_value.status = 200
+        self.settings = dict(desktop.DEFAULTS, user="root", auth_method="password")
+        self.proc = MagicMock(stderr=io.BufferedReader(io.BytesIO()),
+                              stdout=iter([b"PBS_UPLOAD_READY\n", b"PBS_PAIRING=" + b"x" * 32]))
+        self.proc.__enter__.return_value = self.proc
+        self.proc.poll.return_value = None
+        self.proc.wait.return_value = 0
+        # Isolate ssh Popen from the real subprocess.run used for ssh-keygen.
+        module = self.enterContext(patch.object(desktop, "subprocess", wraps=subprocess))
+        module.CREATE_NO_WINDOW = 0
+        module.TimeoutExpired = subprocess.TimeoutExpired
+        self.popen = module.Popen
+        self.popen.return_value = self.proc
+        self.run = module.run
+        self.scan = b"pbs ssh-ed25519 AAAA\npbs ssh-rsa BBBB\n"
+        self.run.side_effect = self.tool
+
+    def tool(self, args, **kwargs):
+        self.assertGreater(kwargs["timeout"], 0)
+        self.assertNotIn(b"secret", kwargs["input"])
+        if args[0] == "ssh-keyscan":
+            self.assertEqual(args[args.index("-p") + 1], str(self.settings["ssh_port"]))
+            return subprocess.CompletedProcess(args, 0, self.scan)
+        self.assertEqual(args[0], "ssh-keygen")
+        if "-F" in args:
+            self.assertEqual(Path(args[-1]), self.pins)
+            found = args[2].encode() + b" " in self.pins.read_bytes()
+            return subprocess.CompletedProcess(args, int(not found), b"", b"")
+        self.assertIn("-lf", args)
+        kind = b"ED25519" if b"AAAA" in kwargs["input"] else b"RSA"
+        return subprocess.CompletedProcess(args, 0, b"256 SHA256:" + b"x" * 43 + b" no comment (" + kind + b")")
+
+    def connect(self):
+        desktop.connect_controller(self.settings, 12345, "secret").close()
+
+    def test_decline_blocks_all_entry_paths(self):
+        def test_mode():
+            with patch.object(desktop, "load_config", return_value=desktop.Connection(self.settings, "secret")), \
+                    patch.object(desktop, "ask_config", side_effect=SystemExit) as retry, \
+                    patch.object(desktop, "test_server") as check:
+                try:
+                    desktop.main(test=True)
+                except SystemExit:
+                    pass
+                self.assert_no_ssh()
+                check.assert_not_called()
+                self.assertIn("not confirmed", retry.call_args.args[1])
+
+        for path, launch in [
+            ("connect", self.connect),
+            ("service", lambda: desktop.start_controller_service(self.settings, "secret")),
+            ("install", lambda: desktop.install_controller(self.settings, "secret")),
+            ("repair", lambda: desktop.install_controller(self.settings, "secret", repair=True)),
+            ("test mode", test_mode),
+        ]:
+            with self.subTest(path=path):
+                self.proc.stderr = io.BufferedReader(io.BytesIO())
+                self.proc.stdout = iter([b"PBS_UPLOAD_READY\n", b"PBS_PAIRING=" + b"x" * 32])
+                self.popen.reset_mock()
+                self.dialog.reset_mock()
+                try:
+                    launch()
+                except RuntimeError as exc:
+                    self.assertIn("not confirmed", str(exc))
+                self.assert_no_ssh()
+                self.proc.stdin.write.assert_not_called()
+                self.proc.stdin.__enter__.return_value.write.assert_not_called()
+                self.dialog.assert_called_once()
+                self.assertFalse(self.pins.exists())
+
+    def test_scan_failures_do_not_launch(self):
+        for failure in (subprocess.CompletedProcess([], 1, self.scan), subprocess.CompletedProcess([], 0, b""),
+                        subprocess.TimeoutExpired("ssh-keyscan", 12), subprocess.CompletedProcess([], 0, b"garbage")):
+            with self.subTest(failure=failure):
+                self.proc.stderr = io.BufferedReader(io.BytesIO())
+                self.run.side_effect = [failure]
+                with self.assertRaises(RuntimeError):
+                    self.connect()
+                self.assert_no_ssh()
+                self.dialog.assert_not_called()
+
+    def assert_no_ssh(self):
+        # Avoid printing the entire inherited process environment on regression.
+        if self.popen.called:
+            self.fail("Unexpected SSH launch")
+        self.popen.assert_not_called()
+
+    def assert_strict(self, args):
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertIn(f'UserKnownHostsFile="{self.pins.as_posix()}"', args)
+
+    def test_confirm_before_password_and_upload(self):
+        self.settings["ssh_port"] = 2222
+
+        def confirm(host, port, fingerprints):
+            self.popen.assert_not_called()
+            self.assertFalse(self.pins.exists())
+            self.assertEqual((host, port), ("pbs", 2222))
+            self.assertEqual(fingerprints, ["256 SHA256:" + "x" * 43 + f" no comment ({kind})"
+                                            for kind in ("ED25519", "RSA")])
+            return True
+
+        def launch(args, **kwargs):
+            self.assert_strict(args)
+            self.assertEqual(self.pins.read_bytes().strip(), self.scan.replace(b"pbs ", b"[pbs]:2222 ").strip())
+            return self.proc
+
+        self.dialog.side_effect = confirm
+        self.popen.side_effect = launch
+        self.assertEqual(desktop.install_controller(self.settings, "secret", repair=True), "x" * 32)
+        self.dialog.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.proc.stdin.write.call_args_list], [b"secret\n", b"bundle"])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH keygen unavailable")
+    def test_known_host_real_lookup(self):
+        # Use the installed tool where available, with no network or SSH session.
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            self.pins.parent.mkdir()
+            self.pins.write_bytes(b"pbs " + key.with_suffix(".pub").read_bytes())
+            self.run.side_effect = subprocess.run
+            desktop.start_controller_service(self.settings, None)
+            self.assert_strict(self.popen.call_args.args[0])
+            self.dialog.assert_not_called()
+            self.assertEqual(self.run.call_args.args[0][1:3], ["-F", "pbs"])
+
+    def test_confirm_first_install(self):
+        self.dialog.return_value = True
+        self.assertEqual(desktop.install_controller(self.settings, "secret"), "x" * 32)
+        self.assert_strict(self.popen.call_args.args[0])
+        self.dialog.assert_called_once()
+        self.assertEqual(self.pins.read_bytes().strip(), self.scan.strip())
+
+    def test_confirm_test_server_tunnel(self):
+        self.dialog.return_value = True
+        with patch.object(desktop, "load_config", return_value=desktop.Connection(self.settings, "secret")), \
+                patch.object(desktop, "test_server") as check, patch.object(desktop, "message") as error, \
+                patch.object(desktop, "ask_config", side_effect=AssertionError("unexpected retry")):
+            desktop.main(test=True)
+            error.assert_not_called()
+            check.assert_called_once()
+        self.assert_strict(self.popen.call_args.args[0])
+        self.dialog.assert_called_once()
+        self.assertEqual(self.pins.read_bytes().strip(), self.scan.strip())
+
+    def test_confirm_default_port_before_tunnel(self):
+        self.dialog.return_value = True
+        self.connect()
+        self.dialog.assert_called_once()
+        self.assertEqual(self.pins.read_bytes().strip(), self.scan.strip())
+        self.assert_strict(self.popen.call_args.args[0])
+
+    def test_reconnect_with_existing_or_removed_pin(self):
+        self.pins.parent.mkdir()
+        self.pins.write_bytes(self.scan)
+        for known in (True, False):
+            if not known:
+                self.pins.unlink()
+            self.popen.reset_mock()
+            self.proc.stderr = io.BufferedReader(io.BytesIO())
+            supervisor = desktop.TunnelSupervisor.__new__(desktop.TunnelSupervisor)
+            supervisor.settings, supervisor.port, supervisor.password = self.settings, 12345, "secret"
+            supervisor.tunnel = None
+            supervisor.stopping = Mock()
+            supervisor.stopping.wait.side_effect = [False, False, True]
+            supervisor.stopping.is_set.return_value = False
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(supervisor._supervise).result()
+            self.dialog.assert_not_called()
+            if known:
+                self.popen.assert_called_once()
+                self.assert_strict(self.popen.call_args.args[0])
+            else:
+                self.assert_no_ssh()
+
+
+class LaunchAuditTests(unittest.TestCase):
+    def test_dialog_defaults_to_no_and_shows_console_command(self):
+        tk = Mock()
+        tk.messagebox.NO = "no"
+        tk.messagebox.askyesno.return_value = False
+        # Exercise the actual dialog function with only tkinter replaced.
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            self.assertTrue(hasattr(desktop, "confirm_host_key"), "Missing confirmation dialog")
+            self.assertFalse(desktop.confirm_host_key("pbs", 2222, ["256 SHA256:example (ED25519)"]))
+        question = tk.messagebox.askyesno.call_args
+        self.assertEqual(question.kwargs["default"], "no")
+        for value in ("pbs", "2222", "256 SHA256:example (ED25519)",
+                      "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"):
+            self.assertIn(value, question.args[1])
+
+    def test_all_process_calls_accounted_for(self):
+        tree = ast.parse(Path(desktop.__file__).read_text(encoding="utf-8"))
+        functions = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = ast.unparse(node.func)
+            if name.split(".")[-1] not in {"run", "Popen", "ssh_parameters", "host_key_tool"}:
+                continue
+            owner = min((f for f in functions.values() if f.lineno <= node.lineno <= f.end_lineno),
+                        key=lambda f: f.end_lineno - f.lineno)
+            first = node.args[0]
+            executable = first.elts[0] if isinstance(first, ast.List) else first
+            calls.append((owner.name, name, ast.unparse(executable)))
+        self.assertCountEqual(calls, [
+            ("open_ssh", "ssh_parameters", "settings"), ("open_ssh", "subprocess.Popen", "args"),
+            ("install_controller", "ssh_parameters", "settings"), ("install_controller", "subprocess.Popen", "args"),
+            ("edit_connection", "subprocess.Popen", "*launch"),
+            ("host_key_tool", "subprocess.run", "args"),
+            ("ensure_host_key", "host_key_tool", "'ssh-keygen'"),
+            ("ensure_host_key", "host_key_tool", "'ssh-keyscan'"),
+            ("ensure_host_key", "host_key_tool", "'ssh-keygen'"),
+        ])
+        for name in ("open_ssh", "install_controller"):
+            assignments = [n for n in ast.walk(functions[name]) if isinstance(n, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == "args" for t in ast.walk(n.targets[0]))]
+            self.assertEqual([ast.unparse(n.value.func) for n in assignments], ["ssh_parameters"])
+        self.assertIn("launch = [sys.executable]", ast.unparse(functions["edit_connection"]))
+        self.assertIn("ensure_host_key(host, port)", ast.unparse(functions["ssh_parameters"]))
+
+    def test_no_permissive_host_policy(self):
+        for path in [ROOT / "README.md", *(ROOT / "desktop").glob("*.py"), *(ROOT / "docs").rglob("*")]:
+            if path.is_file():
+                for forbidden in (b"accept-new", b"StrictHostKeyChecking=no"):
+                    self.assertFalse(forbidden in path.read_bytes(), str(path))
 
 
 if __name__ == "__main__":
