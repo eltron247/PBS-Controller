@@ -2,7 +2,7 @@
 
 A small, self-hosted controller for an existing TrueNAS → Proxmox Backup Server ingest script. Run the backup from a Windows desktop window **or** a web browser, and watch the same live console in the same window. The backup continues if either UI disconnects.
 
-> **Status:** Initial implementation. Not installed on your PBS host; review and test the service integration before production use.
+For first-time setup from Windows, open [Windows desktop application](#windows-desktop-application). The launcher includes the server installer.
 
 ## What it does
 
@@ -12,7 +12,7 @@ A small, self-hosted controller for an existing TrueNAS → Proxmox Backup Serve
 - Shared HTML/JavaScript interface for web and a Windows WebView2 desktop wrapper.
 - Controller API requires an access token and listens on **127.0.0.1 only** by default.
 
-## Install on PBS (Debian/Proxmox Backup Server)
+## Manual installation on PBS (Debian/Proxmox Backup Server)
 
 **Do not install or start a second backup while your old nohup job is still running.** Wait for it to finish, confirm the existing backup works, and make a copy of the script/configuration.
 
@@ -51,15 +51,15 @@ On the first run, enter your PBS hostname and SSH username, then enter your **SS
 
 The app remembers your connection settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. The SSH server must allow password authentication for the account if you sign in with a password.
 
-If the controller port is closed, the launcher can start the installed `pbs-controller.service` on PBS and then open the dashboard. This is enabled by default for `root`. Other SSH administrators can select **Start the PBS Controller service if needed** if their account can start the unit with passwordless sudo. The PBS server component needs a one-time installation. Opening the dashboard does not start a backup.
+For a new server, use an SSH administrator, keep **Controller port** at **8765**, and select **Start or offer to install the controller**. This is enabled by default for `root`. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The PBS host needs the existing executable `/usr/local/sbin/truenas-backup.sh`, working package sources and access to Python packages. Wait for any existing transfer to finish first.
 
-Enter the controller API token after the window connects. After successful sign-in, the app saves the token in Windows Credential Manager for that PBS connection and reuses it on later launches. If SSH exits while the window is open, the launcher retries and the page resumes polling when the service returns.
+The launcher starts an installed service if needed. When connecting to an existing controller for the first time, enter its API token if prompted. Windows Credential Manager remembers the token for that connection. Opening the dashboard does not start a backup. See [installation and server test](docs/DEPLOYMENT.md#windows-setup-and-server-test).
 
 GitHub Actions builds the EXE on pull requests and pushes to `main`. It runs the test suite and checks that the packaged app opens its first-run setup before uploading the artifact. To build and check it locally on Windows, run these commands from the repository root:
 
 ```powershell
 py -m pip install pyinstaller -r desktop/requirements.txt
-py -m PyInstaller --noconfirm --onefile --windowed --name PBS-Controller --collect-all webview desktop/app.py
+py desktop/build.py
 pwsh -File desktop/Test-WindowsExecutable.ps1 dist/PBS-Controller.exe
 ```
 

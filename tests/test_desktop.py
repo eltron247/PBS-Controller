@@ -155,12 +155,54 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual("/usr/bin/sudo -n " in command, user != "root")
                 ssh.close.assert_called_once()
 
+    def test_only_missing_service_offers_install_then_reconnects(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        tunnel = Mock()
+        with patch.object(desktop, "start_tunnel", side_effect=[desktop.ControllerUnavailable(), tunnel]), \
+                patch.object(desktop, "start_controller_service", side_effect=desktop.ControllerMissing()), \
+                patch.object(desktop, "offer_install", return_value="test-pairing") as install, \
+                patch.object(desktop, "write_credential", return_value=True) as save:
+            self.assertIs(desktop.connect_controller(settings, 12345, "test-password"), tunnel)
+        install.assert_called_once_with(settings, "test-password")
+        save.assert_called_once_with("PBS Controller:root@pbs:22/8765", "root", "test-pairing")
+
+    def test_service_permission_failure_does_not_trigger_installation(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        with patch.object(desktop, "start_tunnel", side_effect=desktop.ControllerUnavailable()), \
+                patch.object(desktop, "start_controller_service", side_effect=RuntimeError("Denied")), \
+                patch.object(desktop, "offer_install") as install:
+            with self.assertRaisesRegex(RuntimeError, "Denied"):
+                desktop.connect_controller(settings, 12345, None)
+        install.assert_not_called()
+
+    def test_server_test_reads_only_authenticated_status(self):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"unit":"pbs-truenas-backup.service","state":"idle"}'
+        with patch.object(desktop, "HTTPConnection", return_value=connection):
+            self.assertEqual(desktop.check_status(12345, "test"), "idle")
+        connection.request.assert_called_once_with("GET", "/api/status", headers={"Authorization": "Bearer test"})
+        connection.close.assert_called_once()
+
+    def test_test_mode_closes_connection_without_opening_dashboard(self):
+        connection = desktop.Connection(dict(desktop.DEFAULTS))
+        with patch.object(desktop, "load_config", return_value=connection) as load, \
+                patch.object(desktop, "free_local_port", return_value=12345), \
+                patch.object(desktop, "TunnelSupervisor") as supervisor, \
+                patch.object(desktop, "test_server") as check, patch.object(desktop, "webview") as window:
+            desktop.main(test=True)
+        load.assert_called_once_with(True)
+        check.assert_called_once_with(connection.settings, 12345)
+        supervisor.return_value.close.assert_called_once()
+        window.create_window.assert_not_called()
+
     def test_missing_service_is_reported_as_a_server_installation_requirement(self):
         settings = {**desktop.DEFAULTS, "user": "root"}
         ssh = Mock()
         ssh.proc.wait.return_value = 42
         with patch.object(desktop, "open_ssh", return_value=ssh):
-            with self.assertRaisesRegex(RuntimeError, "pbs-controller.service is missing"):
+            with self.assertRaisesRegex(desktop.ControllerMissing, "pbs-controller.service is missing"):
                 desktop.start_controller_service(settings, None)
         ssh.close.assert_called_once()
 

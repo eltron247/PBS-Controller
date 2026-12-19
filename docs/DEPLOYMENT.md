@@ -5,7 +5,7 @@
 - PBS/Debian with systemd and working executable `/usr/local/sbin/truenas-backup.sh`.
 - Python 3 + venv, sudo and util-linux (`flock`): `apt-get install python3-venv sudo util-linux git`.
 - Script credentials and mount paths accessible when run by root via systemd.
-- Windows OpenSSH client with key/agent-based authentication, WebView2 Runtime for desktop.
+- Windows OpenSSH client with password or key/agent authentication, WebView2 Runtime for desktop.
 
 ## Handoff from nohup
 
@@ -18,7 +18,15 @@ tail -f /var/log/run-pbs-job.log
 
 **Wait until the last legacy transfer completes.** Do not use `nohup` alongside unit-managed jobs. The installer does not stop existing jobs or change `truenas-backup.sh`.
 
-## Install
+## Windows setup and server test
+
+1. Wait for any existing backup to finish. Launch the Windows app as your usual Windows user. A shortcut to the executable with the argument `--test-server` opens the connection form and runs the server test.
+2. Confirm the PBS host and use `root` or an SSH administrator with passwordless sudo permission to install the bundled software. Keep controller port **8765** and select **Start or offer to install the controller**. Choose **Connect**.
+3. For a missing controller, review the target host in the installation prompt and select **Yes**. The launcher uploads the matching server files over SSH and checks their digest before extraction. The installer checks the backup script and running transfers, installs missing `python3-venv` and `sudo` packages, and fetches Python dependencies. The host needs working Debian package sources and Python package access.
+4. Setup creates the controller account, API and backup units, limited sudo rule and token described below. It enables and starts the API, then pairs the Windows account through Windows Credential Manager. A stopped controller only needs permission to start its unit. Tunnel-only accounts require an already running service.
+5. **PBS Controller test passed** confirms SSH, the API health check and authenticated status for the TrueNAS backup unit. The test reports the current backup state and exits. It never submits a backup start or stop. Reopen the regular launcher for the dashboard.
+
+## Manual installation
 
 ```sh
 git clone https://github.com/eltron247/PBS-Controller.git
@@ -46,7 +54,7 @@ journalctl -u pbs-controller.service -n 100 --no-pager
 
 The desktop app uses Windows OpenSSH and WebView2. On first use, enter the host and SSH username, then enter an SSH password or leave it blank to use a private key or agent. Password sign-in requires the server to allow SSH password authentication for that account. The app saves connection settings to `%APPDATA%\PBS-Controller\config.json`. **Remember SSH password** saves the password separately in Windows Credential Manager after the connection succeeds. OpenSSH automatically remembers a new host and rejects a changed key. The launcher displays connection failures and lets you correct settings or retry in the app. A successful dashboard sign-in saves the API token in Windows Credential Manager for later launches. A tunnel-only key intentionally cannot open a remote shell. Existing configs using root continue to work.
 
-When PBS refuses a connection to the controller port, the desktop app can start an installed `pbs-controller.service` and retry the health check. This is enabled by default for `root`. For another SSH administrator, the **Start the PBS Controller service if needed** option requires permission to run `/usr/bin/sudo -n /usr/bin/systemctl --no-ask-password start pbs-controller.service` on PBS. Tunnel-only accounts can connect to a running controller. The server installer remains a separate one-time setup step.
+The launcher enables service startup by default for `root`. Other SSH administrators can start an installed unit if they have permission to run `/usr/bin/sudo -n /usr/bin/systemctl --no-ask-password start pbs-controller.service` on PBS.
 
 For browsers on another computer, create a tunnel:
 

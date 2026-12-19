@@ -1,8 +1,11 @@
 """Windows desktop wrapper: WebView2 + a host-key-verified SSH tunnel to PBS."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -43,6 +46,10 @@ class AuthenticationError(RuntimeError):
 
 
 class ControllerUnavailable(RuntimeError):
+    pass
+
+
+class ControllerMissing(RuntimeError):
     pass
 
 
@@ -110,7 +117,7 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
                         row=row, column=1, columnspan=2, sticky="w", padx=8, pady=(0, 5),
                     )
                 row += 1
-            ttk.Checkbutton(frame, text="Start the PBS Controller service if needed (SSH administrator)",
+            ttk.Checkbutton(frame, text="Start or offer to install the controller (SSH administrator)",
                             variable=self.start_service, command=self.choose_start_option).grid(
                 row=row, columnspan=3, sticky="w", padx=8, pady=5,
             )
@@ -290,7 +297,7 @@ class Tunnel:
         self.proc.stderr.close()
 
 
-def open_ssh(settings: dict, options: list[str], password: str | None, command: str | None = None) -> Tunnel:
+def ssh_parameters(settings: dict, options: list[str], password: str | None, command: str | None):
     ssh = shutil.which("ssh.exe") or shutil.which("ssh")
     if not ssh:
         raise RuntimeError("Windows OpenSSH client not found on PATH. Install the Windows OpenSSH Client.")
@@ -325,6 +332,11 @@ def open_ssh(settings: dict, options: list[str], password: str | None, command: 
     args.extend(["--", dest])
     if command is not None:
         args.append(command)
+    return args, env, payload
+
+
+def open_ssh(settings: dict, options: list[str], password: str | None, command: str | None = None) -> Tunnel:
+    args, env, payload = ssh_parameters(settings, options, password, command)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         args, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
@@ -420,13 +432,125 @@ def start_controller_service(settings: dict, password: str | None) -> None:
     finally:
         ssh.close()
     if result == 42:
-        raise RuntimeError("PBS responded over SSH, but pbs-controller.service is missing. "
-                           "The PBS Controller server component needs a one-time installation on this host.")
+        raise ControllerMissing("pbs-controller.service is missing on this host.")
     if result != 0:
         detail = ssh.error_tail()
         if not detail:
             detail = "Check that the SSH account can run the service start command on PBS."
         raise RuntimeError("PBS did not start pbs-controller.service.\n\n" + detail)
+
+
+def controller_target(settings: dict) -> str:
+    return (f"PBS Controller:{settings['user']}@{settings['host'].casefold()}:"
+            f"{settings['ssh_port']}/{settings['remote_port']}")
+
+
+def server_payload() -> bytes:
+    directory = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1] / "build"
+    return (directory / "pbs-server.tar.gz").read_bytes()
+
+
+def install_command(payload: bytes, root: bool) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    script = f"""set -eu
+export LC_ALL=C
+umask 022
+work=$(mktemp -d /tmp/pbs-controller.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+echo PBS_UPLOAD_READY
+cat > server.tar.gz
+echo '{digest}  server.tar.gz' | sha256sum --check --status || exit 43
+tar -xzf server.tar.gz
+/bin/bash deploy/install-pbs.sh --first-install
+"""
+    sudo = "" if root else "/usr/bin/sudo -n "
+    return f"exec {sudo}/bin/bash -c {shlex.quote(script)}"
+
+
+def install_controller(settings: dict, password: str | None) -> str:
+    validate_config(settings)
+    payload = server_payload()
+    command = install_command(payload, settings["user"] == "root")
+    args, env, login = ssh_parameters(settings, ["-o", "StdinNull=no"], password, command)
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env) as proc:
+        ssh = Tunnel(proc)
+        # Wait for the authenticated session before writing any archive bytes to the
+        # pipe used by Windows OpenSSH's password helper. Bound stalled setup as well.
+        timeout = threading.Timer(300, proc.kill)
+        timeout.start()
+        try:
+            try:
+                with proc.stdin:
+                    if login:
+                        proc.stdin.write(login)
+                        proc.stdin.flush()
+                    for line in proc.stdout:
+                        if line.strip() == b"PBS_UPLOAD_READY":
+                            proc.stdin.write(payload)
+                            break
+            except BrokenPipeError:
+                pass
+            pairing = None
+            for line in proc.stdout:
+                if line.startswith(b"PBS_PAIRING="):
+                    pairing = line.strip().removeprefix(b"PBS_PAIRING=")
+            result = proc.wait()
+        finally:
+            timeout.cancel()
+            ssh.close()
+    if result == 43:
+        raise RuntimeError("PBS could not verify the uploaded controller files. Reconnect to retry.")
+    if result != 0:
+        detail = ssh.error_tail().strip() or "The connection timed out or the administrator command was denied."
+        raise RuntimeError("Controller setup failed.\n\n" + detail)
+    if not pairing or not re.fullmatch(rb"[!-~]{32,1024}", pairing):
+        raise RuntimeError("PBS did not return a valid controller pairing token. Reconnect to check the service.")
+    return pairing.decode("ascii")
+
+
+def offer_install(settings: dict, password: str | None) -> str:
+    import tkinter as tk
+    from concurrent.futures import ThreadPoolExecutor
+    from tkinter import messagebox, ttk
+
+    if settings["remote_port"] != DEFAULTS["remote_port"]:
+        raise RuntimeError("First-time installation uses controller port 8765. Change the port to 8765 and reconnect.")
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        host = settings["host"]
+        if not messagebox.askyesno(
+            "Install PBS Controller?",
+            f"The controller is missing on {host}. Install and start it now?\n\n"
+            "Setup installs required packages, a service account, the controller and backup units, "
+            "and a limited sudo rule. It pairs this Windows account with the controller.\n\n"
+            "Setup requires the existing TrueNAS backup script and leaves backups idle.",
+            parent=root,
+        ):
+            raise SystemExit(0)
+        root.title("PBS Controller")
+        root.protocol("WM_DELETE_WINDOW", lambda: None)
+        ttk.Label(root, text=f"Installing and starting PBS Controller on {host}…", padding=16).pack()
+        progress = ttk.Progressbar(root, mode="indeterminate")
+        progress.pack(fill="x", padx=16, pady=(0, 16))
+        progress.start()
+        root.deiconify()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            task = executor.submit(install_controller, settings, password)
+
+            def check_progress():
+                if task.done():
+                    root.quit()
+                else:
+                    root.after(150, check_progress)
+
+            root.after(150, check_progress)
+            root.mainloop()
+            return task.result()
+    finally:
+        root.destroy()
 
 
 def connect_controller(settings: dict, port: int, password: str | None) -> Tunnel:
@@ -436,7 +560,12 @@ def connect_controller(settings: dict, port: int, password: str | None) -> Tunne
     except ControllerUnavailable:
         if not auto_start:
             raise
-    start_controller_service(settings, password)
+    try:
+        start_controller_service(settings, password)
+    except ControllerMissing:
+        token = offer_install(settings, password)
+        if not write_credential(controller_target(settings), settings["user"], token):
+            raise RuntimeError("PBS installed the controller, but Windows could not save the pairing token.")
     return start_tunnel(settings, port, password=password)
 
 
@@ -529,8 +658,7 @@ def save_connection(connection: Connection) -> None:
 
 
 def remember_token(window, url: str, settings: dict) -> None:
-    target = (f"PBS Controller:{settings['user']}@{settings['host'].casefold()}:"
-              f"{settings['ssh_port']}/{settings['remote_port']}")
+    target = controller_target(settings)
     saved = read_credential(target) or ""
 
     def save_controller_token(token: str) -> bool:
@@ -573,10 +701,62 @@ def remember_token(window, url: str, settings: dict) -> None:
     window.events.loaded += attach_to_dashboard
 
 
-def main(edit: bool = False) -> None:
+def check_status(port: int, token: str) -> str:
+    connection = HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        connection.request("GET", "/api/status", headers={"Authorization": "Bearer " + token})
+        response = connection.getresponse()
+        if response.status == 401:
+            raise AuthenticationError("The controller rejected the access token.")
+        if response.status != 200:
+            raise RuntimeError(f"The controller status check returned HTTP {response.status}.")
+        data = json.loads(response.read(65536))
+        if (not isinstance(data, dict) or data.get("unit") != "pbs-truenas-backup.service"
+                or data.get("state") not in ("idle", "running", "starting", "failed")):
+            raise RuntimeError("The response did not identify the TrueNAS backup service.")
+        return data["state"]
+    except (HTTPException, ValueError) as exc:
+        raise RuntimeError("PBS returned an invalid response to the status check.") from exc
+    finally:
+        connection.close()
+
+
+def test_server(settings: dict, port: int) -> None:
+    import tkinter as tk
+    from tkinter import messagebox, simpledialog
+
+    target = controller_target(settings)
+    token = read_credential(target)
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        if token:
+            try:
+                state = check_status(port, token)
+            except AuthenticationError:
+                token = None
+        if not token:
+            token = simpledialog.askstring("PBS Controller test", "Enter the controller API token for this server.",
+                                           show="*", parent=root)
+            if not token:
+                return
+            state = check_status(port, token.strip())
+            if not write_credential(target, settings["user"], token.strip()):
+                raise RuntimeError("Status check passed, but Windows could not remember the controller token.")
+        messagebox.showinfo(
+            "PBS Controller test passed",
+            f"{settings['host']} passed SSH, controller health and authenticated status checks.\n\n"
+            f"Backup state: {state}. The test did not start or stop a backup.",
+            parent=root,
+        )
+    finally:
+        root.destroy()
+
+
+def main(edit: bool = False, test: bool = False) -> None:
     supervisor = None
     try:
-        connection = load_config(edit)
+        connection = load_config(edit or test)
         while supervisor is None:
             try:
                 port = free_local_port()
@@ -588,6 +768,9 @@ def main(edit: bool = False) -> None:
                 save_connection(connection)
             except OSError:
                 message("PBS Controller", "Connected, but the connection settings could not be saved.")
+        if test:
+            test_server(connection.settings, port)
+            return
         url = f"http://127.0.0.1:{port}"
         window = webview.create_window(
             "PBS Controller", url,
@@ -619,4 +802,4 @@ def main(edit: bool = False) -> None:
 if __name__ == "__main__":
     if os.environ.get("PBS_CONTROLLER_ASKPASS") == "1":
         raise SystemExit(askpass())
-    main(edit="--settings" in sys.argv[1:])
+    main(edit="--settings" in sys.argv[1:], test="--test-server" in sys.argv[1:])
