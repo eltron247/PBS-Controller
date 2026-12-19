@@ -78,7 +78,7 @@ def main():
         assert app.check_status(8765, token) == "idle"
         marker = Path("/run/test-pbs-backup")
         assert not marker.exists()
-        assert not Path("/etc/sudoers.d/pbs-controller").exists()
+        subprocess.run(["sudo", "-n", "test", "!", "-e", "/etc/sudoers.d/pbs-controller"], check=True)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             try:
@@ -89,15 +89,20 @@ def main():
                 raise AssertionError("Unprivileged runner could connect to control socket")
         print("Offline root install, pairing, UI, idle status and duplicate guard passed.")
         # The test script on this disposable runner only touches a marker and sleeps.
-        request(token, "/api/start", "{}")
-        wait_for_state(token, "running")
-        for _ in range(50):
-            if marker.exists():
-                break
-            time.sleep(0.1)
-        assert marker.exists()
-        request(token, "/api/stop", '{"confirm":true}')
-        wait_for_state(token, "idle")
+        try:
+            request(token, "/api/start", "{}")
+            wait_for_state(token, "running")
+            for _ in range(50):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            assert marker.exists()
+            request(token, "/api/stop", '{"confirm":true}')
+            wait_for_state(token, "idle")
+        except Exception:
+            subprocess.run(["sudo", "-n", "journalctl", "--no-pager", "-n", "40",
+                            "-u", "pbs-controller-control@*.service", "-u", "pbs-truenas-backup.service"])
+            raise
         print("Started and stopped the inert fixture without sudo.")
 
 

@@ -8,7 +8,7 @@ Browser ── SSH tunnel or authenticated TLS proxy ── 127.0.0.1:8765 on PB
                                                      token-authenticated REST
                                                         ├─ read log
                                                         ├─ SQLite run history
-                                                        └─ sudo exact systemctl start/stop
+                                                        └─ local systemd control socket
                                                                     │
                                                                     ▼
                                                         systemd root service
@@ -29,7 +29,7 @@ No privileged process runs on Windows. The GUI is a WebView2 shell around the sa
 - `GET /api/log/download`: latest controller run's log segment at time of request.
 - `GET /api/history`: SQLite controller-initiated run history.
 
-Every `/api/*` endpoint requires a bearer token, compared as UTF-8 bytes so malformed/non-ASCII credentials return 401. There is no arbitrary shell execution API. The only privileged argv are `/usr/bin/sudo -n /usr/bin/systemctl start --no-block pbs-truenas-backup.service` and `/usr/bin/sudo -n /usr/bin/systemctl stop --no-block pbs-truenas-backup.service`.
+Every `/api/*` endpoint requires a bearer token, compared as UTF-8 bytes so malformed/non-ASCII credentials return 401. The API runs with `NoNewPrivileges=yes`. It sends one line to `/run/pbs-controller-control.sock` (root:pbs-controller, 0660). Systemd runs a short-lived root helper which accepts only `start` or `stop` and always targets `pbs-truenas-backup.service` with `--no-block`. It accepts no command arguments or unit names.
 
 The frontend uses `textContent` for server-provided strings rather than rendering HTML. Console chunks are appended as text nodes and trimmed from the front above 500,000 characters, retaining an omission marker and auto-follow behavior. No permissive CORS policy. All HTTP responses carry a strict same-origin CSP (scripts and styles are external), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 

@@ -16,13 +16,14 @@ For first-time setup from Windows, open [Windows desktop application](#windows-d
 
 **Do not install or start a second backup while your old nohup job is still running.** Wait for it to finish, confirm the existing backup works, and make a copy of the script/configuration.
 
+For manual setup, download the **PBS-Controller-Linux** artifact from the same CI run, unzip it on your workstation and copy `pbs-server.tar.gz` to PBS. From a new, private directory on PBS, run as root
+
 ```sh
-git clone https://github.com/eltron247/PBS-Controller.git
-cd PBS-Controller
-sudo bash deploy/install-pbs.sh
+tar xzf pbs-server.tar.gz
+bash deploy/install-pbs.sh
 ```
 
-The installer creates `pbs-controller` as an unprivileged service account, installs the Python backend, the backup systemd unit, a narrow sudoers rule for starting/stopping only that unit, and a random API token. **It never starts a backup during installation.** The token is in `/etc/pbs-controller/controller.env` (readable by root and the service group); the installer also displays it once.
+The installer creates an unprivileged `pbs-controller` service account, installs the bundled backend, the backup systemd unit and a local socket limited to starting and stopping that unit. **It never starts a backup during installation.** The random token is in `/etc/pbs-controller/controller.env` (readable by root and the service group). The manual installer displays it once.
 
 Check service status:
 
@@ -51,11 +52,11 @@ On the first run, enter your PBS hostname and SSH username, then enter your **SS
 
 The app remembers your connection settings and uses Windows OpenSSH to connect. OpenSSH remembers new servers automatically and blocks connections if a trusted server key changes. The SSH server must allow password authentication for the account if you sign in with a password.
 
-For a new server, use an SSH administrator, keep **Controller port** at **8765**, and select **Start or offer to install the controller**. This is enabled by default for `root`. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The PBS host needs the existing executable `/usr/local/sbin/truenas-backup.sh`, working package sources and access to Python packages. Wait for any existing transfer to finish first.
+For a new server, use `root`, keep **Controller port** at **8765**, and leave **Start or offer to install the controller** checked. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The EXE includes the Linux runtime for x86-64 PBS (Debian 12 or newer). Root setup and backup control work without internet, sudo or system Python on PBS. The existing executable `/usr/local/sbin/truenas-backup.sh` is required. Wait for any existing transfer to finish first.
 
 The launcher starts an installed service if needed. When connecting to an existing controller for the first time, enter its API token if prompted. Windows Credential Manager remembers the token for that connection. Opening the dashboard does not start a backup. See [installation and server test](docs/DEPLOYMENT.md#windows-setup-and-server-test).
 
-GitHub Actions builds the EXE on pull requests and pushes to `main`. It runs the test suite and checks that the packaged app opens its first-run setup before uploading the artifact. To build and check it locally on Windows, run these commands from the repository root:
+GitHub Actions builds the EXE on pull requests and pushes to `main`. It tests the Linux bundle offline with systemd, embeds that bundle and checks the packaged app opens its setup. For a local Windows build, first extract the matching **PBS-Controller-Linux** artifact into `build/` so it contains `pbs-server.tar.gz`. Then run these commands from the repository root
 
 ```powershell
 py -m pip install pyinstaller -r desktop/requirements.txt
@@ -68,7 +69,7 @@ pwsh -File desktop/Test-WindowsExecutable.ps1 dist/PBS-Controller.exe
 After installation, use **the same systemd unit** from SSH:
 
 ```sh
-sudo systemctl start --no-block pbs-truenas-backup.service
+systemctl start --no-block pbs-truenas-backup.service
 tail -f /var/log/run-pbs-job.log
 ```
 
@@ -80,7 +81,7 @@ The GUI streams appended console text, using byte offsets to resume after reconn
 
 History is reconciled every second while the API runs, even without connected clients. Rows are bound to systemd invocation identity and start time, and completion times come from systemd. A start that never activates within 60 seconds fails with "Unit did not start". If systemd's retained invocation has been replaced during an observation gap, the controller reports an unavailable outcome instead of borrowing a manual run's result.
 
-For upgrades, run `git pull` and rerun `sudo bash deploy/install-pbs.sh`. This replaces installed code with root-owned files and restarts the controller, preserving the token and history. A running backup continues under its separate unit.
+For upgrades, repeat the manual installation with the new offline archive. This replaces the bundled runtime and restarts the controller, preserving the token and history. A running backup continues under its separate unit.
 
 The existing log file is preserved and appended to. If you configure log rotation, use `create 0640 root pbs-controller` and ensure the controller account can read new log files. Check log size periodically.
 

@@ -2,8 +2,8 @@
 
 ## Prerequisites
 
-- PBS/Debian with systemd and working executable `/usr/local/sbin/truenas-backup.sh`.
-- Python 3 + venv, sudo and util-linux (`flock`): `apt-get install python3-venv sudo util-linux git`.
+- x86-64 PBS on Debian 12 or newer with systemd and working executable `/usr/local/sbin/truenas-backup.sh`.
+- Standard Debian utilities including Bash, tar, gzip, coreutils, `flock`, `pgrep` and `useradd`. The root path needs no sudo, Python installation, package repositories or internet connection.
 - Script credentials and mount paths accessible when run by root via systemd.
 - Windows OpenSSH client with password or key/agent authentication, WebView2 Runtime for desktop.
 
@@ -21,26 +21,23 @@ tail -f /var/log/run-pbs-job.log
 ## Windows setup and server test
 
 1. Wait for any existing backup to finish. Launch the Windows app as your usual Windows user. A shortcut to the executable with the argument `--test-server` opens the connection form and runs the server test.
-2. Confirm the PBS host and use `root` or an SSH administrator with passwordless sudo permission to install the bundled software. Keep controller port **8765** and select **Start or offer to install the controller**. Choose **Connect**.
-3. For a missing controller, review the target host in the installation prompt and select **Yes**. The launcher uploads the matching server files over SSH and checks their digest before extraction. The installer checks the backup script and running transfers, installs missing `python3-venv` and `sudo` packages, and fetches Python dependencies. The host needs working Debian package sources and Python package access.
-4. Setup creates the controller account, API and backup units, limited sudo rule and token described below. It enables and starts the API, then pairs the Windows account through Windows Credential Manager. A stopped controller only needs permission to start its unit. Tunnel-only accounts require an already running service.
+2. Confirm the PBS host and use `root`. Keep controller port **8765** and select **Start or offer to install the controller**. Choose **Connect**. A non-root installer account requires passwordless sudo permission.
+3. For a missing controller, review the target host in the installation prompt and select **Yes**. The launcher uploads the runtime, web assets and service files over SSH and checks their digest before extraction. The installer checks the backup script and running transfers and tests the packaged runtime before installing any units.
+4. Setup creates the controller account, API and backup units, control socket and token. It enables and starts the API, then pairs the Windows account through Windows Credential Manager. A stopped controller only needs permission to start its unit. Tunnel-only accounts require an already running service.
 5. **PBS Controller test passed** confirms SSH, the API health check and authenticated status for the TrueNAS backup unit. The test reports the current backup state and exits. It never submits a backup start or stop. Reopen the regular launcher for the dashboard.
 
 ## Manual installation
 
+Extract the **PBS-Controller-Linux** artifact from the desired CI run on a workstation. Transfer the included archive to a new, private directory on PBS. As root, run
+
 ```sh
-git clone https://github.com/eltron247/PBS-Controller.git
-cd PBS-Controller
-sudo bash deploy/install-pbs.sh
+tar xzf pbs-server.tar.gz
+bash deploy/install-pbs.sh
 ```
 
-This places the server under `/opt/pbs-controller`, secret under `/etc/pbs-controller/controller.env`, service units under `/etc/systemd/system`, and run history at `/var/lib/pbs-controller/history.sqlite3`. Installed `controller` and `web` trees are replaced completely, excluding Python caches, with root:root ownership, directories 0755 and files 0644. The installer preserves `/var/log/run-pbs-job.log`, gives the controller group read access, enables and restarts the API service. **It does not start or stop a backup.** The token is printed only for first-time install; retrieve it later as root from the environment file.
+This places the bundled server under `/opt/pbs-controller/server`, secret under `/etc/pbs-controller/controller.env`, service units under `/etc/systemd/system`, and run history at `/var/lib/pbs-controller/history.sqlite3`. The installer preserves `/var/log/run-pbs-job.log`, gives the controller group read access, enables and restarts the API service. **It does not start or stop a backup.** The manual installer prints the token only on first installation.
 
-The sudoers rule matches these exact two commands (including `--no-block` for stop):
-
-```sudoers
-pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block pbs-truenas-backup.service, /usr/bin/systemctl stop --no-block pbs-truenas-backup.service
-```
+The API runs as `pbs-controller`. A group-restricted systemd socket activates a root helper for start and stop requests on the fixed backup unit. No sudoers rule is installed. Manual upgrades from prior versions leave any old local sudoers configuration untouched.
 
 Check API before any backup:
 
@@ -91,7 +88,7 @@ Use directory mode 0700 for `.ssh`, file mode 0600 for `authorized_keys`, and ac
 - Manual start: `systemctl start --no-block pbs-truenas-backup.service`
 - Manual stop: `systemctl stop --no-block pbs-truenas-backup.service` (queues a stop that interrupts transfer). GUI stop records `stopping` before queuing it, then `interrupted` when the unit ends. Systemd allows up to 45 seconds before killing remaining processes; the HTTP request does not wait for that timeout.
 - Rotate token by replacing `PBS_CONTROLLER_TOKEN` with a fresh 32+-character random token in `/etc/pbs-controller/controller.env`, then restarting `pbs-controller.service`.
-- Update source via `git pull` and rerun `sudo bash deploy/install-pbs.sh`. This replaces stale code and executes `systemctl enable pbs-controller.service` then `systemctl restart pbs-controller.service`. Existing token and SQLite history are preserved with additive schema migration. Restarting the controller does not affect a running backup in the separate unit.
+- Repeat the manual installation with the newer server archive. Existing token and SQLite history are preserved with additive schema migration. Restarting the controller does not affect a running backup in the separate unit.
 - If configuring logrotate, ensure the new log file is readable by group `pbs-controller` (`create 0640 root pbs-controller`). Verify rotation behavior with a test run.
 - To disable GUI without changing the backup script: `systemctl disable --now pbs-controller.service`.
 
