@@ -357,19 +357,17 @@ class Controller:
                 reset = (file_id is not None and file_id != actual_id) or (
                     offset is not None and offset > size
                 )
-                from_tail = False
                 if offset is None or reset:
                     last = self._last()
                     if not reset and last and last["log_file_id"] == actual_id:
                         offset = min(last["log_offset"], size)
                     else:
                         offset = max(0, size - INITIAL_TAIL)
-                        from_tail = offset > 0
                 offset = max(0, offset)
                 file.seek(offset)
                 data = file.read(MAX_LOG_CHUNK)
-                # Only an arbitrary tail cut can start inside a character.
-                if from_tail:
+                # A nonzero offset can land inside a UTF-8 character.
+                if offset:
                     skip = 0
                     for byte in data[:3]:
                         if byte & 0xC0 != 0x80:

@@ -184,6 +184,14 @@ class APITests(unittest.TestCase):
         self.assertIsInstance(logged.records[0].exc_info[1], ValueError)
         self.assertIsNotNone(logged.records[0].exc_info[2])
 
+    def test_log_explicit_offset_inside_utf8_character(self):
+        raw = "a€rest".encode()
+        self.controller.log_path.write_bytes(raw)
+        response = self.app.get("/api/log", params={"offset": 2}, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        chunk = response.json()
+        self.assertEqual((chunk["text"], chunk["offset"]), ("rest", len(raw)))
+
     def test_start_log_history_stop_confirmation(self):
         started = self.app.post("/api/start", headers=self.auth)
         self.assertEqual(started.status_code, 200)

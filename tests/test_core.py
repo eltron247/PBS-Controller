@@ -400,6 +400,29 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(chunk["text"], raw[len("old𐍈".encode()):chunk["offset"]].decode())
                 self.assertTrue(chunk["more"])
 
+    def test_log_utf8_explicit_offsets_inside_character(self):
+        for char in ("é", "€", "𐍈"):
+            encoded = char.encode()
+            raw = b"a" + encoded + "rest é".encode()
+            self.log.write_bytes(raw)
+            for offset in range(2, 1 + len(encoded)):
+                with self.subTest(char=char, offset=offset):
+                    chunk = self.controller.log_chunk(offset)
+                    self.assertNotIn("\ufffd", chunk["text"])
+                    self.assertEqual(chunk["text"], "rest é")
+                    self.assertEqual(chunk["offset"], len(raw))
+                    eof = self.controller.log_chunk(chunk["offset"], chunk["file_id"])
+                    self.assertEqual((eof["text"], eof["offset"]), ("", len(raw)))
+
+    def test_log_utf8_stored_offset_inside_character(self):
+        encoded = "€".encode()
+        self.log.write_bytes(b"a" + encoded[:1])
+        self.controller.start()
+        with self.log.open("ab") as stream:
+            stream.write(encoded[1:] + "𐍈".encode()[:1])
+        chunk = self.controller.log_chunk(None)
+        self.assertEqual((chunk["text"], chunk["offset"]), ("", 1 + len(encoded)))
+
     def test_log_utf8_incomplete_eof(self):
         char = "𐍈".encode()
         self.log.write_bytes(b"ok" + char[:3])

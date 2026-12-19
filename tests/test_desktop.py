@@ -1,6 +1,7 @@
 """SSH lifecycle tests use stdlib fakes and never open a desktop window."""
 import ast
 import io
+import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
@@ -667,10 +668,23 @@ class LaunchAuditTests(unittest.TestCase):
         self.assertIn("ensure_host_key(host, port)", ast.unparse(functions["ssh_parameters"]))
 
     def test_no_permissive_host_policy(self):
-        for path in [ROOT / "README.md", *(ROOT / "desktop").glob("*.py"), *(ROOT / "docs").rglob("*")]:
-            if path.is_file():
-                for forbidden in (b"accept-new", b"StrictHostKeyChecking=no"):
-                    self.assertFalse(forbidden in path.read_bytes(), str(path))
+        excluded = {".git", "build", "dist", "__pycache__"}
+        forbidden_strings = ("accept" + "-new", "StrictHostKeyChecking=" + "no")
+        for directory, subdirectories, filenames in os.walk(ROOT):
+            subdirectories[:] = sorted(set(subdirectories) - excluded)
+            for filename in sorted(filenames):
+                path = Path(directory) / filename
+                if filename in excluded or path.is_symlink() or not path.is_file():
+                    continue
+                raw = path.read_bytes()
+                if b"\x00" in raw:
+                    continue
+                try:
+                    contents = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                for forbidden in forbidden_strings:
+                    self.assertNotIn(forbidden, contents, str(path.relative_to(ROOT)))
 
 
 if __name__ == "__main__":
