@@ -1,6 +1,7 @@
 """Narrow, testable adapter for one systemd-managed PBS ingest job."""
 from __future__ import annotations
 
+import codecs
 import os
 import signal
 import socket
@@ -356,18 +357,32 @@ class Controller:
                 reset = (file_id is not None and file_id != actual_id) or (
                     offset is not None and offset > size
                 )
+                from_tail = False
                 if offset is None or reset:
                     last = self._last()
                     if not reset and last and last["log_file_id"] == actual_id:
                         offset = min(last["log_offset"], size)
                     else:
                         offset = max(0, size - INITIAL_TAIL)
+                        from_tail = offset > 0
                 offset = max(0, offset)
                 file.seek(offset)
                 data = file.read(MAX_LOG_CHUNK)
+                # Only an arbitrary tail cut can start inside a character.
+                if from_tail:
+                    skip = 0
+                    for byte in data[:3]:
+                        if byte & 0xC0 != 0x80:
+                            break
+                        skip += 1
+                    offset += skip
+                    data = data[skip:]
+                # Non-final decoding leaves an incomplete suffix for the next poll.
+                # At EOF, wait for an append instead of requesting an immediate retry.
+                text, consumed = codecs.utf_8_decode(data, "replace", False)
                 return {
-                    "text": data.decode("utf-8", errors="replace"),
-                    "offset": offset + len(data),
+                    "text": text,
+                    "offset": offset + consumed,
                     "file_id": actual_id,
                     "size": size,
                     "reset": reset,

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from controller.core import BusyError, Controller, START_GRACE_SECONDS, iso
+from controller.core import BusyError, Controller, INITIAL_TAIL, MAX_LOG_CHUNK, START_GRACE_SECONDS, iso
 
 
 class ControllerTests(unittest.TestCase):
@@ -369,6 +369,60 @@ class ControllerTests(unittest.TestCase):
         rotated = self.controller.log_chunk(second["offset"], first["file_id"])
         self.assertTrue(rotated["reset"])
         self.assertEqual(rotated["text"], "fresh\n")
+
+    def test_log_utf8_chunk_boundary(self):
+        for char in ("é", "雪", "𐍈"):
+            for split in range(1, len(char.encode())):
+                with self.subTest(char=char, split=split):
+                    prefix = "a" * (MAX_LOG_CHUNK - split)
+                    original = prefix + char + " end"
+                    raw = original.encode()
+                    self.log.write_bytes(raw)
+                    first = self.controller.log_chunk(0)
+                    self.assertEqual(first["offset"], len(prefix))
+                    self.assertTrue(first["more"])
+                    second = self.controller.log_chunk(first["offset"], first["file_id"])
+                    self.assertEqual(second["offset"], len(raw))
+                    self.assertFalse(second["more"])
+                    self.assertEqual(first["text"], raw[:first["offset"]].decode())
+                    self.assertEqual(second["text"], raw[first["offset"]:].decode())
+                    self.assertEqual(first["text"] + second["text"], original)
+
+    def test_log_utf8_tail_start(self):
+        raw = "old𐍈".encode() + b"x" * (INITIAL_TAIL - 3)
+        self.log.write_bytes(raw)
+        for offset in (None, len(raw) + 1):
+            with self.subTest(offset=offset):
+                chunk = self.controller.log_chunk(offset)
+                self.assertEqual(chunk["reset"], offset is not None)
+                self.assertTrue(chunk["text"].startswith("x"))
+                self.assertNotIn("\ufffd", chunk["text"])
+                self.assertEqual(chunk["text"], raw[len("old𐍈".encode()):chunk["offset"]].decode())
+                self.assertTrue(chunk["more"])
+
+    def test_log_utf8_incomplete_eof(self):
+        char = "𐍈".encode()
+        self.log.write_bytes(b"ok" + char[:3])
+        first = self.controller.log_chunk(0)
+        self.assertEqual(first["text"], "ok")
+        self.assertEqual(first["offset"], 2)
+        self.assertFalse(first["more"])
+        pending = self.controller.log_chunk(first["offset"], first["file_id"])
+        self.assertEqual(pending["text"], "")
+        self.assertEqual(pending["offset"], 2)
+        self.assertFalse(pending["more"])
+        with self.log.open("ab") as stream:
+            stream.write(char[3:])
+        final = self.controller.log_chunk(pending["offset"], pending["file_id"])
+        self.assertEqual(final["text"], "𐍈")
+        self.assertEqual(final["offset"], 2 + len(char))
+        self.assertFalse(final["more"])
+
+    def test_log_invalid_utf8(self):
+        self.log.write_bytes(b"a\xffb")
+        chunk = self.controller.log_chunk(0)
+        self.assertEqual(chunk["text"], "a\ufffdb")
+        self.assertEqual(chunk["offset"], 3)
 
     def test_recent_log_only(self):
         self.controller.start()

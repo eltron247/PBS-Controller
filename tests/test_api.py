@@ -6,7 +6,7 @@ import unittest
 import time
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("PBS_CONTROLLER_TOKEN", "a" * 48)
 os.environ.setdefault("PBS_CONTROLLER_DB", str(Path(tempfile.gettempdir()) / "pbs-controller-import-test.sqlite3"))
@@ -55,6 +55,72 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.app.post("/api/start").status_code, 401)
         self.assertEqual(self.app.get("/").status_code, 200)
 
+    def test_api_route_authorization(self):
+        expected = {
+            ("GET", "/api/status"): "status",
+            ("POST", "/api/start"): "start",
+            ("POST", "/api/stop"): "stop",
+            ("GET", "/api/history"): "history",
+            ("GET", "/api/log"): "log_chunk",
+            ("GET", "/api/log/download"): "latest_log_start",
+        }
+        engine = Mock(spec=Controller, wraps=self.controller)
+        engine.log_path = self.controller.log_path
+        token = "S" * 48
+        app = create_app(controller=engine, token=token)
+        routes = [(method, route.path) for route in app.routes
+                  if route.path.startswith("/api/") for method in route.methods]
+        self.assertCountEqual(routes, list(expected))
+        cases = {
+            "missing": {},
+            "wrong": {"Authorization": "Bearer " + "X" * len(token)},
+            "lowercase": {"Authorization": "bearer " + token},
+            "empty": {"Authorization": "Bearer "},
+            "valid": {"Authorization": "Bearer " + token},
+        }
+        # Keep background reconciliation out of the request spy.
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        for method, path in routes:
+            body = {"json": {"confirm": True}} if path == "/api/stop" else {}
+            for case, headers in cases.items():
+                with self.subTest(method=method, path=path, case=case):
+                    engine.reset_mock()
+                    response = client.request(method, path, headers=headers, **body)
+                    if case == "valid":
+                        self.assertNotEqual(response.status_code, 401)
+                        getattr(engine, expected[method, path]).assert_called_once()
+                    else:
+                        self.assertEqual(response.status_code, 401)
+                        self.assertEqual(engine.method_calls, [])
+
+    def test_download_latest_run_snapshot(self):
+        self.assertEqual(self.app.post("/api/start", headers=self.auth).status_code, 200)
+        path = self.controller.log_path
+        segment = b"current run\n" * 6000
+        with path.open("ab") as stream:
+            stream.write(segment)
+
+        original_open = Path.open
+
+        def append_before_read(target, mode="r", *args, **kwargs):
+            if target == path and mode == "rb":
+                with original_open(path, "ab") as stream:
+                    stream.write(b"later\n")
+            return original_open(target, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", append_before_read):
+            response = self.app.get("/api/log/download", headers=self.auth)
+        self.assertTrue(path.read_bytes().endswith(b"later\n"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, segment)
+        self.assertEqual(response.headers["content-disposition"], 'attachment; filename="pbs-backup-run.log"')
+        self.assertEqual(response.headers["content-type"], "text/plain; charset=utf-8")
+
+    def test_download_missing_log(self):
+        self.controller.log_path.unlink()
+        self.assertEqual(self.app.get("/api/log/download", headers=self.auth).status_code, 404)
+
     def test_non_ascii_bearer_is_unauthorized(self):
         # httpx text headers are ASCII-only; raw header bytes exercise the ASGI path.
         response = self.app.get("/api/status", headers=[(b"authorization", "Bearer café 🔒".encode("utf-8"))])
@@ -94,6 +160,29 @@ class APITests(unittest.TestCase):
             self.assertTrue(refreshed.wait(timeout=2))
             worker = next(t for t in threading.enumerate() if t.name == "history-reconcile")
         self.assertFalse(worker.is_alive())
+
+    def test_reconcile_retries_after_value_error_and_stops(self):
+        engine = Mock(spec=Controller)
+        recovered = threading.Event()
+        workers = []
+
+        def reconcile():
+            workers.append(threading.current_thread())
+            if len(workers) == 1:
+                raise ValueError("unexpected history value")
+            recovered.set()
+
+        engine.reconcile.side_effect = reconcile
+        app = create_app(controller=engine, token="S" * 48)
+        with patch("controller.api.RECONCILE_INTERVAL_SECONDS", 0.01):
+            with self.assertLogs("controller.api", level="ERROR") as logged:
+                with TestClient(app):
+                    self.assertTrue(recovered.wait(timeout=2), "worker did not retry")
+                    self.assertIs(workers[0], workers[1])
+                    self.assertTrue(workers[0].is_alive())
+        self.assertFalse(workers[0].is_alive())
+        self.assertIsInstance(logged.records[0].exc_info[1], ValueError)
+        self.assertIsNotNone(logged.records[0].exc_info[2])
 
     def test_start_log_history_stop_confirmation(self):
         started = self.app.post("/api/start", headers=self.auth)
