@@ -21,10 +21,16 @@ tail -f /var/log/run-pbs-job.log
 ## Windows setup and server test
 
 1. Wait for any existing backup to finish. Launch the Windows app as your usual Windows user. A shortcut to the executable with the argument `--test-server` opens the connection form and runs the server test.
-2. Confirm the PBS host and use `root`. Keep controller port **8765** and select **Start or offer to install the controller**. Choose **Connect**. A non-root installer account requires passwordless sudo permission.
+2. Confirm the PBS host and use `root`. Keep controller port **8765** and select **Start or offer to install or repair the controller**. Choose **Connect**. A non-root installer account requires passwordless sudo permission.
 3. For a missing controller, review the target host in the installation prompt and select **Yes**. The launcher uploads the runtime, web assets and service files over SSH and checks their digest before extraction. The installer checks the backup script and running transfers and tests the packaged runtime before installing any units.
 4. Setup creates the controller account, API and backup units, control socket and token. It enables and starts the API, then pairs the Windows account through Windows Credential Manager. A stopped controller only needs permission to start its unit. Tunnel-only accounts require an already running service.
 5. **PBS Controller test passed** confirms SSH, the API health check and authenticated status for the TrueNAS backup unit. The test reports the current backup state and exits. It never submits a backup start or stop. Reopen the regular launcher for the dashboard.
+
+## Repair a failed controller from Windows
+
+Open the launcher or its server test shortcut. If starting an installed controller fails or it fails the subsequent health check, the launcher offers **Repair PBS Controller?** once. Verify the host and choose **Yes**. Choosing **No** exits without uploading anything. SSH sign-in or forwarding permission errors do not trigger repair.
+
+Repair uses the embedded offline archive. It refuses a healthy controller, an active backup, a masked or unrecognized controller unit, or conflicting backup and control units. It replaces the managed controller runtime and unit, clears the systemd failure counter, and restarts the controller. It preserves valid pairing credentials, the log, the history database and the TrueNAS script. If the token is missing or unusable, setup creates a replacement. If restart or the local health check fails, the installer restores the previous controller files. Windows checks authenticated status through the tunnel before saving the pairing and opening the dashboard.
 
 ## Manual installation
 

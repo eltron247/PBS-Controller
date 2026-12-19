@@ -35,7 +35,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r server-requirements.txt pyinstaller
       - run: python desktop/build.py --server
-      - name: Verify offline root installation, dashboard and backup controls against systemd
+      - name: Verify offline root install, repair, rollback and backup controls against systemd
         timeout-minutes: 7
         run: python -m tests.verify_install
       - uses: actions/upload-artifact@v4

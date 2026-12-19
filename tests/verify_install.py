@@ -34,8 +34,61 @@ def request(token, path, body=None):
         response = client.getresponse()
         content = response.read()
         assert response.status == 200 and content, (path, response.status, content[:500])
+        return content
     finally:
         client.close()
+
+
+def repair(payload):
+    # Local health checks need loopback in the service's network namespace.
+    remote = app.install_command(payload, root=True, repair=True)
+    assert "sudo" not in remote and "--repair" in remote
+    command = ["sudo", "-n", "systemd-run", "--wait", "--pipe", "--quiet",
+               "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost",
+               "-p", "InaccessiblePaths=-/usr/bin/sudo -/usr/sbin/visudo -/usr/bin/apt-get -/usr/bin/python3",
+               "/bin/sh", "-ec", remote]
+    return subprocess.run(command, input=payload, capture_output=True, timeout=90)
+
+
+def verify_repair(payload, token, script, directory):
+    def admin(*args, input=None):
+        return subprocess.run(["sudo", "-n", *args], input=input, check=True, stdout=subprocess.PIPE).stdout
+
+    history = request(token, "/api/history")
+    assert b'"id":' in history
+    log = "/var/log/run-pbs-job.log"
+    admin("tee", "-a", log, input=b"preserved log\n")
+    original = admin("sha256sum", script, log, "/etc/pbs-controller/controller.env",
+                     "/etc/systemd/system/pbs-truenas-backup.service")
+    healthy = repair(payload)
+    assert healthy.returncode and b"responding now" in healthy.stderr, healthy.stderr
+    admin("systemctl", "stop", "pbs-controller.service")
+    binary = "/opt/pbs-controller/server/pbs-api"
+    admin("chmod", "0644", binary)
+    start = subprocess.run(["sudo", "-n", "/bin/sh", "-c", app.start_service_command(True)],
+                           capture_output=True, timeout=30)
+    assert start.returncode == 44, (start.returncode, start.stderr)
+
+    # Keep the replacement from starting even after restoring the executable.
+    override = "/run/systemd/system/pbs-controller.service.d/broken.conf"
+    config = Path(directory) / "broken.conf"
+    config.write_text("[Service]\nExecStart=\nExecStart=/missing-pbs-test-program\n")
+    admin("install", "-m", "0644", config, override)
+    admin("systemctl", "daemon-reload")
+    failed = repair(payload)
+    assert failed.returncode and b"Restoring the previous" in failed.stderr, failed.stderr
+    assert not os.access(binary, os.X_OK)
+    assert b"PBS_PAIRING=" not in failed.stdout
+    admin("unlink", override)
+    admin("systemctl", "daemon-reload")
+    restored = repair(payload)
+    assert restored.returncode == 0, restored.stderr
+    assert restored.stdout.splitlines() == [b"PBS_UPLOAD_READY", b"PBS_PAIRING=" + token.encode()]
+    wait_for_state(token, "idle")
+    assert original == admin("sha256sum", script, log, "/etc/pbs-controller/controller.env",
+                             "/etc/systemd/system/pbs-truenas-backup.service")
+    assert history == request(token, "/api/history")
+    print("Verified healthy refusal, failed start detection, rollback, offline repair and data preservation.")
 
 
 def main():
@@ -97,6 +150,9 @@ def main():
                     break
                 time.sleep(0.1)
             assert marker.exists()
+            blocked = repair(payload)
+            assert blocked.returncode and b"backup unit is idle" in blocked.stderr, blocked.stderr
+            assert app.check_status(8765, token) == "running"
             request(token, "/api/stop", '{"confirm":true}')
             wait_for_state(token, "idle")
         except Exception:
@@ -104,6 +160,7 @@ def main():
                             "-u", "pbs-controller-control@*.service", "-u", "pbs-truenas-backup.service"])
             raise
         print("Started and stopped the inert fixture without sudo.")
+        verify_repair(payload, token, script, directory)
 
 
 if __name__ == "__main__":

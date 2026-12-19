@@ -183,6 +183,76 @@ class DesktopTests(unittest.TestCase):
                 desktop.connect_controller(settings, 12345, None)
         install.assert_not_called()
 
+    def test_only_remote_failure_code_selects_repair(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        for result in (1, 44, 255):
+            ssh = Mock()
+            ssh.proc.wait.return_value = result
+            ssh.error_tail.return_value = "Service problem"
+            with self.subTest(result=result), patch.object(desktop, "open_ssh", return_value=ssh):
+                with self.assertRaises(RuntimeError) as error:
+                    desktop.start_controller_service(settings, None)
+                self.assertEqual(isinstance(error.exception, desktop.ControllerBroken), result == 44)
+
+    def test_repair_after_start_failure_or_failed_health_check(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        for failure in (desktop.ControllerBroken("Bad unit"), None):
+            tunnel = Mock()
+            calls = [desktop.ControllerUnavailable("Refused")]
+            if not failure:
+                calls.append(desktop.ControllerUnavailable("Unhealthy"))
+            calls.append(tunnel)
+            with self.subTest(failure=failure), patch.object(desktop, "start_tunnel", side_effect=calls), \
+                    patch.object(desktop, "start_controller_service", side_effect=failure), \
+                    patch.object(desktop, "offer_install", return_value="pair") as prompt, \
+                    patch.object(desktop, "check_status") as status, \
+                    patch.object(desktop, "write_credential", return_value=True) as save:
+                self.assertIs(desktop.connect_controller(settings, 12345, "pass"), tunnel)
+                prompt.assert_called_once_with(settings, "pass", repair_reason="Bad unit" if failure else "Unhealthy")
+                status.assert_called_once_with(12345, "pair")
+                save.assert_called_once_with(desktop.controller_target(settings), "root", "pair")
+
+    def test_repair_auth_failure_closes_tunnel_without_saving_or_looping(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        tunnel = Mock()
+        with patch.object(desktop, "start_tunnel", side_effect=[desktop.ControllerUnavailable(), tunnel]), \
+                patch.object(desktop, "start_controller_service", side_effect=desktop.ControllerBroken("Failed")), \
+                patch.object(desktop, "offer_install", return_value="invalid") as prompt, \
+                patch.object(desktop, "check_status", side_effect=desktop.AuthenticationError("Rejected")), \
+                patch.object(desktop, "write_credential") as save:
+            with self.assertRaises(desktop.AuthenticationError):
+                desktop.connect_controller(settings, 12345, None)
+            prompt.assert_called_once()
+            tunnel.close.assert_called_once()
+            save.assert_not_called()
+
+    def test_declining_repair_does_not_upload(self):
+        settings = {**desktop.DEFAULTS, "user": "root"}
+        tk = MagicMock()
+        tk.messagebox.askyesno.return_value = False
+        with patch.dict(sys.modules, {"tkinter": tk}), patch.object(desktop, "install_controller") as upload:
+            with self.assertRaises(SystemExit):
+                desktop.offer_install(settings, None, repair_reason="Broken")
+            self.assertIn("Repair", tk.messagebox.askyesno.call_args.args[0])
+            self.assertIn("pbs", tk.messagebox.askyesno.call_args.args[1])
+            upload.assert_not_called()
+
+    def test_no_repair_after_ssh_error_or_on_custom_port(self):
+        for port, failure in ((8765, desktop.AuthenticationError("SSH")), (7878, desktop.ControllerBroken("bad"))):
+            settings = {**desktop.DEFAULTS, "user": "root", "remote_port": port}
+            with patch.object(desktop, "start_tunnel", side_effect=desktop.ControllerUnavailable()), \
+                    patch.object(desktop, "start_controller_service", side_effect=failure), \
+                    patch.object(desktop, "offer_install") as prompt:
+                with self.assertRaises(type(failure)):
+                    desktop.connect_controller(settings, 12345, None)
+                prompt.assert_not_called()
+
+    def test_repair_uses_dedicated_offline_mode(self):
+        command = desktop.install_command(b"bundle", True, repair=True)
+        self.assertIn("deploy/install-pbs.sh --repair", command)
+        self.assertNotIn("--first-install", command)
+        self.assertNotIn("sudo", command)
+
     def test_server_test_reads_only_authenticated_status(self):
         connection = Mock()
         response = connection.getresponse.return_value

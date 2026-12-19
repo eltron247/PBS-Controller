@@ -53,6 +53,10 @@ class ControllerMissing(RuntimeError):
     pass
 
 
+class ControllerBroken(RuntimeError):
+    """The remote service manager reported a controller startup failure."""
+
+
 def should_start_service(settings: dict) -> bool:
     choice = settings.get("start_service")
     return settings["user"] == "root" if choice is None else choice
@@ -117,7 +121,7 @@ def ask_config(settings: dict | None = None, problem: str = "") -> Connection:
                         row=row, column=1, columnspan=2, sticky="w", padx=8, pady=(0, 5),
                     )
                 row += 1
-            ttk.Checkbutton(frame, text="Start or offer to install the controller (SSH administrator)",
+            ttk.Checkbutton(frame, text="Start or offer to install or repair the controller (SSH administrator)",
                             variable=self.start_service, command=self.choose_start_option).grid(
                 row=row, columnspan=3, sticky="w", padx=8, pady=5,
             )
@@ -366,6 +370,7 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
                "-L", f"127.0.0.1:{local_port}:127.0.0.1:{settings['remote_port']}"]
     tunnel = open_ssh(settings, options, password)
     deadline = time.monotonic() + 12
+    reached_endpoint = False
     while time.monotonic() < deadline:
         if stopping is not None and stopping.is_set():
             break
@@ -389,7 +394,9 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
         connection = HTTPConnection("127.0.0.1", local_port, timeout=0.3)
         try:
             connection.request("GET", "/healthz")
-            if connection.getresponse().status == 200:
+            response = connection.getresponse()
+            reached_endpoint = True
+            if response.status == 200:
                 return tunnel
         except (OSError, HTTPException):
             pass
@@ -409,22 +416,38 @@ def start_tunnel(settings: dict, local_port: int, stopping: threading.Event | No
     if any("administratively prohibited" in line for line in channel_errors):
         raise RuntimeError(f"SSH sign-in succeeded, but the server blocked forwarding to {endpoint}.\n\n"
                            "The PBS SSH account needs permission to forward to this address and port.")
+    if reached_endpoint and not channel_errors:
+        raise ControllerUnavailable(f"The controller at {endpoint} did not pass its health check.")
     diagnostics = "\n".join(dict.fromkeys(detail.splitlines()))
     raise RuntimeError("The PBS Controller service did not respond through SSH. "
                        "Check that the service is running and the controller port is correct.\n\n" + diagnostics)
 
 
+def start_service_command(root: bool) -> str:
+    # Reserve 42 and 44 for explicit remote results. Keep SSH, authorization
+    # and systemd communication errors out of the repair path.
+    prefix = "" if root else "/usr/bin/sudo -n "
+    return f"""export LC_ALL=C
+state=$(/usr/bin/systemctl show --property=LoadState --value pbs-controller.service)
+case "$state" in
+  not-found) exit 42 ;;
+  bad-setting|error) exit 44 ;;
+  loaded) ;;
+  *) echo "Cannot start controller (systemd load state: $state)." >&2; exit 1 ;;
+esac
+detail=$(/usr/bin/timeout 20 {prefix}/usr/bin/systemctl --no-ask-password start pbs-controller.service 2>&1) && exit 0
+result=$?
+echo "$detail" >&2
+case "$detail" in
+  *sudo:*|*denied*|*authentication*|*"Failed to connect"*|*"not permitted"*|*masked*) exit 1 ;;
+esac
+if [ "$result" = 124 ] || [ "$result" = 1 ]; then exit 44; fi
+exit 1"""
+
+
 def start_controller_service(settings: dict, password: str | None) -> None:
     validate_config(settings)
-    # The only remote state change requested by this command is starting the controller's service.
-    sudo = "" if settings["user"] == "root" else "/usr/bin/sudo -n "
-    command = (
-        "export LC_ALL=C; "
-        "state=$(/usr/bin/systemctl show --property=LoadState --value pbs-controller.service 2>/dev/null); "
-        'if [ "$state" = not-found ]; then exit 42; fi; '
-        f"exec {sudo}/usr/bin/systemctl --no-ask-password start pbs-controller.service"
-    )
-    ssh = open_ssh(settings, [], password, command)
+    ssh = open_ssh(settings, [], password, start_service_command(settings["user"] == "root"))
     try:
         result = ssh.proc.wait(timeout=25)
     except subprocess.TimeoutExpired:
@@ -433,6 +456,8 @@ def start_controller_service(settings: dict, password: str | None) -> None:
         ssh.close()
     if result == 42:
         raise ControllerMissing("pbs-controller.service is missing on this host.")
+    if result == 44:
+        raise ControllerBroken(ssh.error_tail().strip() or "Systemd could not start pbs-controller.service.")
     if result != 0:
         detail = ssh.error_tail()
         if not detail:
@@ -450,7 +475,7 @@ def server_payload() -> bytes:
     return (directory / "pbs-server.tar.gz").read_bytes()
 
 
-def install_command(payload: bytes, root: bool) -> str:
+def install_command(payload: bytes, root: bool, *, repair: bool = False) -> str:
     digest = hashlib.sha256(payload).hexdigest()
     script = f"""set -eu
 export LC_ALL=C
@@ -462,16 +487,16 @@ echo PBS_UPLOAD_READY
 cat > server.tar.gz
 echo '{digest}  server.tar.gz' | sha256sum --check --status || exit 43
 tar -xzf server.tar.gz
-/bin/bash deploy/install-pbs.sh --first-install
+/bin/bash deploy/install-pbs.sh {"--repair" if repair else "--first-install"}
 """
     sudo = "" if root else "/usr/bin/sudo -n "
     return f"exec {sudo}/bin/bash -c {shlex.quote(script)}"
 
 
-def install_controller(settings: dict, password: str | None) -> str:
+def install_controller(settings: dict, password: str | None, *, repair: bool = False) -> str:
     validate_config(settings)
     payload = server_payload()
-    command = install_command(payload, settings["user"] == "root")
+    command = install_command(payload, settings["user"] == "root", repair=repair)
     args, env, login = ssh_parameters(settings, ["-o", "StdinNull=no"], password, command)
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env) as proc:
@@ -502,6 +527,8 @@ def install_controller(settings: dict, password: str | None) -> str:
             ssh.close()
     if result == 43:
         raise RuntimeError("PBS could not verify the uploaded controller files. Reconnect to retry.")
+    if result == 44 and not repair:
+        raise ControllerBroken(ssh.error_tail().strip() or "The newly installed controller failed to start.")
     if result != 0:
         detail = ssh.error_tail().strip() or "The connection timed out or the administrator command was denied."
         raise RuntimeError("Controller setup failed.\n\n" + detail)
@@ -510,36 +537,42 @@ def install_controller(settings: dict, password: str | None) -> str:
     return pairing.decode("ascii")
 
 
-def offer_install(settings: dict, password: str | None) -> str:
+def offer_install(settings: dict, password: str | None, *, repair_reason: str | None = None) -> str:
     import tkinter as tk
     from concurrent.futures import ThreadPoolExecutor
     from tkinter import messagebox, ttk
 
     if settings["remote_port"] != DEFAULTS["remote_port"]:
-        raise RuntimeError("First-time installation uses controller port 8765. Change the port to 8765 and reconnect.")
+        raise RuntimeError("Installation and repair use controller port 8765. Check your port and reconnect.")
+    repair = repair_reason is not None
     root = tk.Tk()
     root.withdraw()
     try:
         host = settings["host"]
-        if not messagebox.askyesno(
-            "Install PBS Controller?",
-            f"The controller is missing on {host}. Install and start it now?\n\n"
-            "The launcher includes the offline Linux runtime. Setup creates a service account, "
-            "installs the controller and backup units and pairs this Windows account. "
-            "PBS needs no internet access.\n\n"
-            "Setup requires the existing TrueNAS backup script and leaves backups idle.",
-            parent=root,
-        ):
+        if repair:
+            title = "Repair PBS Controller?"
+            prompt = (f"The controller on {host} failed to start or respond.\n\n{repair_reason}\n\n"
+                      "Reinstall the bundled controller offline, restart it and reconnect? "
+                      "Repair preserves the backup script, log, history and valid pairing token. "
+                      "It does not start or stop a backup.")
+        else:
+            title = "Install PBS Controller?"
+            prompt = (f"The controller is missing on {host}. Install and start it now?\n\n"
+                      "Setup installs the offline runtime, service account and service units, "
+                      "then pairs this Windows account. The existing TrueNAS backup script is required. "
+                      "Setup does not start a backup.")
+        if not messagebox.askyesno(title, prompt, parent=root, default="no"):
             raise SystemExit(0)
         root.title("PBS Controller")
         root.protocol("WM_DELETE_WINDOW", lambda: None)
-        ttk.Label(root, text=f"Installing and starting PBS Controller on {host}…", padding=16).pack()
+        action = "Repairing" if repair else "Installing"
+        ttk.Label(root, text=f"{action} and starting PBS Controller on {host}…", padding=16).pack()
         progress = ttk.Progressbar(root, mode="indeterminate")
         progress.pack(fill="x", padx=16, pady=(0, 16))
         progress.start()
         root.deiconify()
         with ThreadPoolExecutor(max_workers=1) as executor:
-            task = executor.submit(install_controller, settings, password)
+            task = executor.submit(install_controller, settings, password, repair=repair)
 
             def check_progress():
                 if task.done():
@@ -562,12 +595,28 @@ def connect_controller(settings: dict, port: int, password: str | None) -> Tunne
         if not auto_start:
             raise
     try:
-        start_controller_service(settings, password)
-    except ControllerMissing:
-        token = offer_install(settings, password)
+        try:
+            start_controller_service(settings, password)
+        except ControllerMissing:
+            token = offer_install(settings, password)
+            if not write_credential(controller_target(settings), settings["user"], token):
+                raise RuntimeError("PBS installed the controller, but Windows could not save the pairing token.")
+        return start_tunnel(settings, port, password=password)
+    except (ControllerBroken, ControllerUnavailable) as exc:
+        if settings["remote_port"] != DEFAULTS["remote_port"]:
+            raise
+        token = offer_install(settings, password, repair_reason=str(exc))
+    # Only one repair per connection attempt. Verify the repaired API before
+    # replacing a saved credential or opening the dashboard.
+    tunnel = start_tunnel(settings, port, password=password)
+    try:
+        check_status(port, token)
         if not write_credential(controller_target(settings), settings["user"], token):
-            raise RuntimeError("PBS installed the controller, but Windows could not save the pairing token.")
-    return start_tunnel(settings, port, password=password)
+            raise RuntimeError("Repair succeeded, but Windows could not save the pairing token.")
+    except Exception:
+        tunnel.close()
+        raise
+    return tunnel
 
 
 class TunnelSupervisor:

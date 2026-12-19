@@ -15,6 +15,14 @@ LOG=/var/log/run-pbs-job.log
 BACKUP=/usr/local/sbin/truenas-backup.sh
 UNIT_DIR=/etc/systemd/system
 CONTROL_UNITS=(pbs-controller-control.socket pbs-controller-control@.service)
+SERVICE=pbs-controller.service
+UNIT=$UNIT_DIR/$SERVICE
+CONFIG=$ENV_DIR/controller.env
+mode=${1:-manual}
+case "$mode" in
+  manual|--first-install|--repair) ;;
+  *) echo "Unknown setup mode." >&2; exit 1 ;;
+esac
 
 if [[ ! -f "$BACKUP" || ! -x "$BACKUP" ]]; then
   echo "Expected executable backup script at $BACKUP. No service files installed." >&2
@@ -24,14 +32,37 @@ fi
 # First-time desktop setup and manual upgrades share the same installation lock.
 exec 9>/run/lock/pbs-controller-install.lock
 flock -n 9 || { echo "Another PBS Controller installation is running." >&2; exit 1; }
-if [[ "${1:-}" == --first-install ]]; then
+if [[ "$mode" != manual ]]; then
   # Only the final pairing response goes to stdout.
   exec 3>&1
   exec > /dev/null
   state="$(systemctl show --property=LoadState --value pbs-controller.service || true)"
-  if [[ "$state" != not-found || -e "$UNIT_DIR/pbs-controller.service" || -L "$UNIT_DIR/pbs-controller.service" ]]; then
-    echo "The controller unit already exists or systemd is unavailable. Reconnect to check it." >&2
-    exit 1
+  if [[ "$mode" == --first-install ]]; then
+    if [[ "$state" != not-found || -e "$UNIT" || -L "$UNIT" ]]; then
+      echo "The controller unit already exists or systemd is unavailable. Reconnect to check it." >&2
+      exit 1
+    fi
+  else
+    # Recognize this project's offline and legacy units even if ExecStart is broken.
+    if [[ ! "$state" =~ ^(loaded|bad-setting|error)$ || ! -f "$UNIT" || -L "$UNIT" ]] ||
+       ! grep -Fxq 'WorkingDirectory=/opt/pbs-controller' "$UNIT" ||
+       ! grep -Fxq 'User=pbs-controller' "$UNIT" ||
+       ! grep -Fxq 'EnvironmentFile=/etc/pbs-controller/controller.env' "$UNIT"; then
+      echo "Repair stopped. The controller service is masked, missing or unrecognized." >&2
+      exit 1
+    fi
+    for path in "$APP" "$APP/server" "$APP/control.sh" "$ENV_DIR" "$CONFIG" "$LOG" "$STATE"; do
+      if [[ -L "$path" ]]; then
+        echo "Repair will not replace a symbolic link at $path." >&2
+        exit 1
+      fi
+    done
+    for path in "$CONFIG" "$APP/control.sh" "$LOG"; do
+      if [[ -e "$path" && ! -f "$path" ]]; then
+        echo "Expected a regular file at $path. Repair stopped." >&2
+        exit 1
+      fi
+    done
   fi
   for unit in pbs-truenas-backup.service "${CONTROL_UNITS[@]}"; do
     if [[ -L "$UNIT_DIR/$unit" ]] || { [[ -e "$UNIT_DIR/$unit" ]] && ! cmp -s "$SRC/deploy/$unit" "$UNIT_DIR/$unit"; }; then
@@ -39,6 +70,17 @@ if [[ "${1:-}" == --first-install ]]; then
       exit 1
     fi
   done
+fi
+
+check_backup_idle() {
+  if [[ "$mode" == --repair ]]; then
+    local active
+    active="$(systemctl show --property=ActiveState --value pbs-truenas-backup.service || true)"
+    if [[ "$active" != inactive && "$active" != failed ]]; then
+      echo "Repair stopped. Wait until the backup unit is idle." >&2
+      exit 1
+    fi
+  fi
   if pgrep -f '(^|[[:space:]])/usr/local/sbin/[t]ruenas-backup\.sh([[:space:]]|$)' >/dev/null; then
     echo "A TrueNAS backup is running. Wait for it to finish and retry setup." >&2
     exit 1
@@ -46,7 +88,8 @@ if [[ "${1:-}" == --first-install ]]; then
     echo "Could not check for a running TrueNAS backup." >&2
     exit 1
   fi
-fi
+}
+if [[ "$mode" != manual ]]; then check_backup_idle; fi
 
 if [[ ! -x "$SRC/server/pbs-api" || ! -d "$SRC/server/_internal" ]]; then
   echo "Missing offline server runtime. Use the complete PBS-Controller-Linux archive or the Windows launcher." >&2
@@ -58,10 +101,52 @@ if [[ "$(uname -m)" != x86_64 ]]; then
 fi
 install -d -m 0755 -o root -g root "$APP"
 staging="$(mktemp -d "$APP/.install.XXXXXXXX")"
-trap 'rm -rf -- "$staging"' EXIT
+rollback=0
+new_server=0
+saved=("$APP/control.sh" "$CONFIG" "$UNIT" "$UNIT_DIR/pbs-controller-control.socket"
+       "$UNIT_DIR/pbs-controller-control@.service")
+if [[ ! -e "$UNIT_DIR/pbs-truenas-backup.service" ]]; then
+  saved+=("$UNIT_DIR/pbs-truenas-backup.service")
+fi
+finish() {
+  if (( rollback )); then
+    echo "Repair failed. Restoring the previous controller files." >&2
+    systemctl stop "$SERVICE" || true
+    if (( new_server )); then mv -- "$APP/server" "$staging/failed"; fi
+    if [[ -e "$staging/previous" ]]; then mv -- "$staging/previous" "$APP/server"; fi
+    for path in "${saved[@]}"; do
+      if [[ -f "$staging/saved/${path##*/}" ]]; then
+        cp -a -- "$staging/saved/${path##*/}" "$path"
+      else
+        rm -f -- "$path"
+      fi
+    done
+    systemctl daemon-reload
+  fi
+  rm -rf -- "$staging"
+}
+trap finish EXIT
 cp -a --no-preserve=ownership "$SRC/server" "$staging/server"
 # Test the actual bundled imports on the target filesystem before changing any units.
 "$staging/server/pbs-api" --check
+
+if [[ "$mode" == --repair ]]; then
+  if "$staging/server/pbs-api" --probe; then
+    echo "The controller is responding now. Reconnect without reinstalling." >&2
+    exit 1
+  elif [[ $? != 45 ]]; then
+    echo "Cannot check controller health. Repair stopped." >&2
+    exit 1
+  fi
+  check_backup_idle
+  mkdir "$staging/saved"
+  for path in "${saved[@]}"; do
+    if [[ -e "$path" ]]; then cp -a -- "$path" "$staging/saved/"; fi
+  done
+  # Stop a crash loop and clear systemd's start rate limit. Never stop the backup.
+  if [[ "$state" == loaded ]]; then systemctl stop "$SERVICE"; fi
+  rollback=1
+fi
 
 if [[ ! -e "$LOG" ]]; then
   install -m 0640 -o root -g root /dev/null "$LOG"
@@ -76,12 +161,16 @@ install -d -m 0750 -o pbs-controller -g pbs-controller "$STATE"
 chgrp pbs-controller "$LOG"
 chmod 0640 "$LOG"
 
-if [[ ! -e "$ENV_DIR/controller.env" ]]; then
+if [[ ! -e "$CONFIG" ]] || { [[ "$mode" == --repair ]] && ! grep -Eq '^PBS_CONTROLLER_TOKEN=[!-~]{32,1024}$' "$CONFIG"; }; then
   TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')"
   [[ ${#TOKEN} == 64 ]] || exit 1
-  printf 'PBS_CONTROLLER_TOKEN=%s\n' "$TOKEN" > "$staging/controller.env"
-  install -m 0640 -o root -g pbs-controller "$staging/controller.env" "$ENV_DIR/controller.env"
-  if [[ "${1:-}" != --first-install ]]; then
+  if [[ -f "$CONFIG" ]]; then
+    sed '/^PBS_CONTROLLER_TOKEN=/d' "$CONFIG" > "$staging/controller.env"
+    echo >> "$staging/controller.env"
+  fi
+  printf 'PBS_CONTROLLER_TOKEN=%s\n' "$TOKEN" >> "$staging/controller.env"
+  install -m 0640 -o root -g pbs-controller "$staging/controller.env" "$CONFIG"
+  if [[ "$mode" == manual ]]; then
     echo "Controller access token (save this securely):"
     echo "$TOKEN"
   fi
@@ -95,15 +184,30 @@ if [[ -e "$APP/server" ]]; then
   mv -- "$APP/server" "$staging/previous"
 fi
 mv -- "$staging/server" "$APP/server"
+new_server=1
 install -m 0644 -o root -g root "$SRC/deploy/control.sh" "$APP/control.sh"
 for unit in pbs-truenas-backup.service "${CONTROL_UNITS[@]}" pbs-controller.service; do
+  if [[ "$mode" == --repair && "$unit" == pbs-truenas-backup.service && -f "$UNIT_DIR/$unit" ]]; then
+    continue
+  fi
   install -m 0644 -o root -g root "$SRC/deploy/$unit" "$UNIT_DIR/$unit"
 done
 
 systemctl daemon-reload
-systemctl enable pbs-controller.service
-systemctl restart pbs-controller.service
-if [[ "${1:-}" == --first-install ]]; then
+if [[ "$mode" == --repair ]]; then
+  systemctl reset-failed "$SERVICE" "${CONTROL_UNITS[0]}" || true
+  systemctl restart "$SERVICE"
+  if ! "$APP/server/pbs-api" --wait-ready || ! systemctl is-active --quiet "$SERVICE"; then
+    echo "The repaired service failed its local health check on port 8765." >&2
+    exit 1
+  fi
+  systemctl enable "$SERVICE"
+  rollback=0
+else
+  systemctl enable "$SERVICE"
+  systemctl restart "$SERVICE" || exit 44
+fi
+if [[ "$mode" != manual ]]; then
   sed -n 's/^PBS_CONTROLLER_TOKEN=/PBS_PAIRING=/p' "$ENV_DIR/controller.env" >&3
   exit 0
 fi
