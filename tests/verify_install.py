@@ -129,14 +129,27 @@ def verify_backup_unit(payload):
         admin("systemctl", "daemon-reload")
 
 
-def verify_legacy(payload, token):
-    grant = (b"pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block "
-             b"pbs-truenas-backup.service, /usr/bin/systemctl stop --no-block pbs-truenas-backup.service\n")
-    custom = grant + b"# local policy\n"
-    trees = ["/opt/pbs-controller/" + name for name in ("venv", "controller", "web")]
-    for tree in trees:
+LEGACY_GRANT = (b"pbs-controller ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block "
+                b"pbs-truenas-backup.service, /usr/bin/systemctl stop --no-block pbs-truenas-backup.service\n")
+LEGACY_TREES = ["/opt/pbs-controller/" + name for name in ("venv", "controller", "web")]
+
+
+def seed_legacy():
+    for tree in LEGACY_TREES:
         admin("mkdir", tree)
         admin("touch", tree + "/legacy")
+    admin("tee", SUDOERS, input=LEGACY_GRANT)
+    admin("chmod", "0440", SUDOERS)
+
+
+def legacy_snapshot():
+    paths = admin("find", SUDOERS, *LEGACY_TREES, "-printf", "%p %y %m %u %g\n")
+    contents = admin("sha256sum", SUDOERS, *(tree + "/legacy" for tree in LEGACY_TREES))
+    return paths, contents
+
+
+def verify_legacy(payload, token):
+    custom = LEGACY_GRANT + b"# local policy\n"
     unit = "/etc/systemd/system/" + SERVICE
     admin("systemctl", "stop", SERVICE)
     admin("tee", unit, input=b"""[Unit]
@@ -153,14 +166,13 @@ WantedBy=multi-user.target
 """)
     admin("systemctl", "daemon-reload")
     try:
-        admin("tee", SUDOERS, input=grant)
-        admin("chmod", "0440", SUDOERS)
+        seed_legacy()
         first = manual(payload)
         assert first.returncode == 0, first.stderr
         wait_for_state(token, "idle")
         admin("systemctl", "is-active", "--quiet", SERVICE)
         retained = admin("sh", "-c", 'for path do if test -e "$path"; then echo "$path"; fi; done',
-                         "check", SUDOERS, *trees).splitlines()
+                         "check", SUDOERS, *LEGACY_TREES).splitlines()
 
         admin("tee", SUDOERS, input=custom)
         admin("chmod", "0440", SUDOERS)
@@ -181,11 +193,16 @@ def verify_manual_failure(payload, token):
     admin("tee", override, input=b"[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n")
     try:
         admin("systemctl", "daemon-reload")
+        seed_legacy()
+        before = legacy_snapshot()
         result = manual(payload)
         installed = any(line.startswith(b"Installed.") for line in result.stdout.splitlines())
         assert result.returncode and not installed and b"API health check failed" in result.stderr, (
             result.returncode, installed, result.stderr)
+        assert legacy_snapshot() == before, "failed upgrade changed legacy files or permissions"
     finally:
+        admin("rm", "-rf", *LEGACY_TREES)
+        admin("rm", "-f", SUDOERS)
         admin("unlink", override)
         admin("systemctl", "daemon-reload")
         admin("systemctl", "reset-failed", SERVICE)
@@ -241,8 +258,8 @@ def verify_upgrades(payload, token):
     failures = []
     for name, check, args in (
         ("M2", verify_backup_unit, (payload,)),
-        ("P2", verify_legacy, (payload, token)),
         ("M5", verify_manual_failure, (payload, token)),
+        ("P2", verify_legacy, (payload, token)),
         ("M8", verify_completion, (token,)),
         ("M8b", verify_completion, (token, True)),
     ):

@@ -322,6 +322,17 @@ def confirm_host_key(host: str, port: int, fingerprints: list[str]) -> bool:
         root.destroy()
 
 
+def openssh_tools(ssh: str) -> tuple[str, str]:
+    directory = Path(ssh).absolute().parent
+    suffix = ".exe" if os.name == "nt" else ""
+    keygen = directory / ("ssh-keygen" + suffix)
+    keyscan = directory / ("ssh-keyscan" + suffix)
+    for tool in (keygen, keyscan):
+        if not tool.is_file() or not os.access(tool, os.X_OK):
+            raise RuntimeError(f"Required OpenSSH tool missing or not executable next to {ssh}: {tool}")
+    return str(keygen), str(keyscan)
+
+
 def host_key_tool(args: list[str], data: bytes = b"") -> subprocess.CompletedProcess:
     try:
         return subprocess.run(args, input=data, capture_output=True, timeout=12,
@@ -330,10 +341,18 @@ def host_key_tool(args: list[str], data: bytes = b"") -> subprocess.CompletedPro
         raise RuntimeError(f"Cannot verify SSH host keys with {args[0]}: {exc}") from exc
 
 
-def ensure_host_key(host: str, port: int) -> None:
+def host_key_fingerprint(keygen: str, key: bytes) -> str:
+    result = host_key_tool([keygen, "-E", "sha256", "-lf", "-"], key)
+    if result.returncode or not re.fullmatch(rb"\d+ SHA256:[A-Za-z0-9+/]{43} .*\([A-Z0-9]+\)", result.stdout.strip()):
+        raise RuntimeError("Could not verify an SSH host key fingerprint.")
+    return result.stdout.strip().decode("ascii")
+
+
+def ensure_host_key(ssh: str, host: str, port: int) -> None:
+    keygen, keyscan = openssh_tools(ssh)
     target = host if port == 22 else f"[{host}]:{port}"
     if KNOWN_HOSTS.exists():
-        lookup = host_key_tool(["ssh-keygen", "-F", target, "-f", str(KNOWN_HOSTS)])
+        lookup = host_key_tool([keygen, "-F", target, "-f", str(KNOWN_HOSTS)])
         if lookup.returncode == 0:
             return
         if lookup.returncode != 1 or lookup.stderr:
@@ -342,7 +361,7 @@ def ensure_host_key(host: str, port: int) -> None:
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("SSH host key missing. Reopen the launcher to verify the server.")
 
-    scan = host_key_tool(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519,ecdsa,rsa", host])
+    scan = host_key_tool([keyscan, "-T", "5", "-p", str(port), "-t", "ed25519,ecdsa,rsa", host])
     if scan.returncode or not scan.stdout.strip():
         raise RuntimeError(f"No SSH host keys obtained from {host} port {port}. Check the address and SSH service.")
 
@@ -355,11 +374,8 @@ def ensure_host_key(host: str, port: int) -> None:
         if len(fields) != 3 or not re.fullmatch(rb"ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)", fields[1]):
             raise RuntimeError("Invalid SSH host key scan.")
         key = b" ".join(fields[1:]) + b"\n"
-        result = host_key_tool(["ssh-keygen", "-E", "sha256", "-lf", "-"], key)
-        if result.returncode or not re.fullmatch(rb"\d+ SHA256:[A-Za-z0-9+/]{43} .*\([A-Z0-9]+\)", result.stdout.strip()):
-            raise RuntimeError("Could not verify an SSH host key fingerprint.")
         entries.append(target.encode("ascii") + b" " + key)
-        fingerprints.append(result.stdout.strip().decode("ascii"))
+        fingerprints.append(host_key_fingerprint(keygen, key))
     if not entries:
         raise RuntimeError("No SSH host keys found.")
     if confirm_host_key(host, port, fingerprints) is not True:
@@ -369,18 +385,22 @@ def ensure_host_key(host: str, port: int) -> None:
         stream.write(b"\n" + b"".join(entries))
 
 
+def known_hosts_option(path: Path) -> str:
+    return f'UserKnownHostsFile="{path.as_posix()}"'
+
+
 def ssh_parameters(settings: dict, options: list[str], password: str | None, command: str | None):
     ssh = shutil.which("ssh.exe") or shutil.which("ssh")
     if not ssh:
         raise RuntimeError("Windows OpenSSH client not found on PATH. Install the Windows OpenSSH Client.")
     validate_config(settings)
     host, port = settings["host"].lower(), settings["ssh_port"]
-    ensure_host_key(host, port)
+    ensure_host_key(ssh, host, port)
     dest = settings["user"] + "@" + host
     args = [
         ssh, "-T", "-F", "none",
         "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=none",
-        "-o", f'UserKnownHostsFile="{KNOWN_HOSTS.as_posix()}"',
+        "-o", known_hosts_option(KNOWN_HOSTS),
         "-o", "UpdateHostKeys=no",
         "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",

@@ -18,6 +18,7 @@ with patch.dict(sys.modules, {"webview": Mock()}):
 class DesktopTests(unittest.TestCase):
     def known_host(self):
         # These lifecycle tests fake Popen, which subprocess.run also uses.
+        self.enterContext(patch.object(desktop, "openssh_tools", return_value=("keygen", "keyscan")))
         self.enterContext(patch.object(desktop, "KNOWN_HOSTS", Path(__file__), create=True))
         return patch.object(desktop.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))
 
@@ -350,6 +351,12 @@ class DesktopTests(unittest.TestCase):
                     settings = {**desktop.DEFAULTS, field: value}
                     with self.assertRaises(ValueError):
                         desktop.validate_config(settings)
+        for host in ("*", "a,b", "[::1]", "a!b", "|1|x", "a%b"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                desktop.validate_config({**desktop.DEFAULTS, "host": host})
+        for host in ("pbs", "pbs.example.com", "192.0.2.10", "fe80::1"):
+            with self.subTest(host=host):
+                desktop.validate_config({**desktop.DEFAULTS, "host": host})
         desktop.validate_config({**desktop.DEFAULTS, "user": "root"})
 
     def test_settings_round_trip_and_keep_defaults_for_old_files(self):
@@ -432,6 +439,7 @@ class DesktopTests(unittest.TestCase):
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REAL_SSH = shutil.which("ssh.exe") or shutil.which("ssh")
 
 
 class HostTrustTests(unittest.TestCase):
@@ -441,7 +449,13 @@ class HostTrustTests(unittest.TestCase):
         self.enterContext(patch.object(desktop, "KNOWN_HOSTS", self.pins, create=True))
         self.dialog = self.enterContext(patch.object(desktop, "confirm_host_key", create=True, return_value=False))
         self.enterContext(patch.object(sys, "frozen", True, create=True))
-        self.enterContext(patch.object(desktop.shutil, "which", return_value="ssh.exe"))
+        suffix = ".exe" if os.name == "nt" else ""
+        self.ssh = directory / ("ssh" + suffix)
+        self.keygen = directory / ("ssh-keygen" + suffix)
+        self.keyscan = directory / ("ssh-keyscan" + suffix)
+        for tool in (self.ssh, self.keygen, self.keyscan):
+            tool.touch(mode=0o755)
+        self.which = self.enterContext(patch.object(desktop.shutil, "which", return_value=str(self.ssh)))
         self.enterContext(patch.object(desktop, "server_payload", return_value=b"bundle"))
         http = self.enterContext(patch.object(desktop, "HTTPConnection"))
         http.return_value.getresponse.return_value.status = 200
@@ -464,10 +478,10 @@ class HostTrustTests(unittest.TestCase):
     def tool(self, args, **kwargs):
         self.assertGreater(kwargs["timeout"], 0)
         self.assertNotIn(b"secret", kwargs["input"])
-        if args[0] == "ssh-keyscan":
+        if args[0] == str(self.keyscan):
             self.assertEqual(args[args.index("-p") + 1], str(self.settings["ssh_port"]))
             return subprocess.CompletedProcess(args, 0, self.scan)
-        self.assertEqual(args[0], "ssh-keygen")
+        self.assertEqual(args[0], str(self.keygen))
         if "-F" in args:
             self.assertEqual(Path(args[-1]), self.pins)
             found = args[2].encode() + b" " in self.pins.read_bytes()
@@ -514,6 +528,32 @@ class HostTrustTests(unittest.TestCase):
                 self.dialog.assert_called_once()
                 self.assertFalse(self.pins.exists())
 
+    def test_requires_tools_next_to_ssh(self):
+        if os.name != "nt":
+            # Keep the tools beside the selected link, not its target.
+            target = self.ssh.parent / "other" / "ssh"
+            target.parent.mkdir()
+            self.ssh.rename(target)
+            self.ssh.symlink_to(target)
+        self.pins.parent.mkdir()
+        self.pins.write_bytes(self.scan)
+        for tool in (self.keygen, self.keyscan):
+            with self.subTest(missing=tool.name):
+                tool.unlink()
+                with self.assertRaisesRegex(RuntimeError, tool.name):
+                    self.connect()
+                self.assert_no_ssh()
+                self.dialog.assert_not_called()
+                self.run.assert_not_called()
+                tool.touch(mode=0o755)
+
+        self.pins.write_bytes(b"")
+        self.dialog.return_value = True
+        self.connect()
+        self.assertEqual([call.args[0][0] for call in self.run.call_args_list],
+                         [str(self.keygen), str(self.keyscan), str(self.keygen), str(self.keygen)])
+        self.assertEqual(self.popen.call_args.args[0][0], str(self.ssh))
+
     def test_scan_failures_do_not_launch(self):
         for failure in (subprocess.CompletedProcess([], 1, self.scan), subprocess.CompletedProcess([], 0, b""),
                         subprocess.TimeoutExpired("ssh-keyscan", 12), subprocess.CompletedProcess([], 0, b"garbage")):
@@ -557,12 +597,14 @@ class HostTrustTests(unittest.TestCase):
         self.dialog.assert_called_once()
         self.assertEqual([c.args[0] for c in self.proc.stdin.write.call_args_list], [b"secret\n", b"bundle"])
 
-    @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH keygen unavailable")
+    @unittest.skipUnless(REAL_SSH, "OpenSSH unavailable")
     def test_known_host_real_lookup(self):
         # Use the installed tool where available, with no network or SSH session.
         with tempfile.TemporaryDirectory() as tmp:
             key = Path(tmp) / "key"
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            self.which.return_value = REAL_SSH
+            keygen, _ = desktop.openssh_tools(REAL_SSH)
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
             self.pins.parent.mkdir()
             self.pins.write_bytes(b"pbs " + key.with_suffix(".pub").read_bytes())
             self.run.side_effect = subprocess.run
@@ -656,16 +698,16 @@ class LaunchAuditTests(unittest.TestCase):
             ("install_controller", "ssh_parameters", "settings"), ("install_controller", "subprocess.Popen", "args"),
             ("edit_connection", "subprocess.Popen", "*launch"),
             ("host_key_tool", "subprocess.run", "args"),
-            ("ensure_host_key", "host_key_tool", "'ssh-keygen'"),
-            ("ensure_host_key", "host_key_tool", "'ssh-keyscan'"),
-            ("ensure_host_key", "host_key_tool", "'ssh-keygen'"),
+            ("ensure_host_key", "host_key_tool", "keygen"),
+            ("ensure_host_key", "host_key_tool", "keyscan"),
+            ("host_key_fingerprint", "host_key_tool", "keygen"),
         ])
         for name in ("open_ssh", "install_controller"):
             assignments = [n for n in ast.walk(functions[name]) if isinstance(n, ast.Assign)
                            and any(isinstance(t, ast.Name) and t.id == "args" for t in ast.walk(n.targets[0]))]
             self.assertEqual([ast.unparse(n.value.func) for n in assignments], ["ssh_parameters"])
         self.assertIn("launch = [sys.executable]", ast.unparse(functions["edit_connection"]))
-        self.assertIn("ensure_host_key(host, port)", ast.unparse(functions["ssh_parameters"]))
+        self.assertIn("ensure_host_key(ssh, host, port)", ast.unparse(functions["ssh_parameters"]))
 
     def test_no_permissive_host_policy(self):
         excluded = {".git", "build", "dist", "__pycache__"}

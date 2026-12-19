@@ -60,6 +60,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub
 
 Check the host and port, then compare every SHA256 fingerprint by key type. Leave **No** selected if any fingerprint differs or cannot be verified. **Yes** saves the keys in `~/.ssh/known_hosts` for the launcher and manual OpenSSH connections. Known hosts need no prompt. OpenSSH refuses a changed key. Verify the change independently with the PBS administrator before updating the saved keys.
 
+After verifying the key change on the PBS console, run `ssh-keygen -R "[host]:port"` on the Windows machine to remove the old keys. For port 22, use the bare hostname instead (`ssh-keygen -R host`). Reconnect and confirm the new fingerprints as you would for a new host.
+
 For a new installation, use an SSH key for `root` or an administrator with passwordless sudo for the setup and service commands. Keep **Controller port** at **8765** and check **Start or offer to install or repair the controller**. When the service is missing, confirm the host and choose **Yes** to install and start it. The launcher pairs the Windows account with the controller. The EXE includes the Linux runtime for x86-64 PBS (Debian 12 or newer). Root setup and backup control work without internet, sudo or system Python on PBS. The existing executable `/usr/local/sbin/truenas-backup.sh` is required. Wait for any existing transfer to finish first.
 
 If the controller fails to start or stays unreachable after startup, review the host in **Repair PBS Controller?** and choose **Yes** to reinstall the bundled service. Repair checks for an active backup, preserves the backup script, log, history and valid pairing token, and verifies authenticated status before opening the dashboard.

@@ -26,6 +26,9 @@ jobs:
       - run: python -m compileall -q controller desktop
       - run: bash -n deploy/install-pbs.sh && bash -n deploy/control.sh
         if: runner.os == 'Linux'
+      - name: Verify Windows OpenSSH path quoting and fingerprints
+        if: runner.os == 'Windows'
+        run: python -m tests.verify_windows_ssh
       - name: Verify SSH host pinning and changed-key rejection
         if: runner.os == 'Linux'
         run: |

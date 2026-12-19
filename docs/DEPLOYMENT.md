@@ -80,6 +80,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub
 
 Match each displayed `SHA256:…` value to the console output for the same key type. Choose **Yes** only if they match. Only confirmed keys are written to `known_hosts`. Later connections use `StrictHostKeyChecking=yes` and refuse a changed key. Investigate any mismatch at the console before reconnecting.
 
+After verifying the key change on the PBS console, run `ssh-keygen -R "[host]:port"` on the Windows machine to remove the old keys. For port 22, use the bare hostname instead (`ssh-keygen -R host`). Reconnect and confirm the new fingerprints as you would for a new host.
+
 The launcher displays connection failures and lets you correct settings or retry in the app. A successful dashboard sign-in saves the API token in Windows Credential Manager for later launches. A tunnel-only key intentionally cannot open a remote shell. Existing configs using root continue to work.
 
 The launcher enables service startup by default for `root`. Other SSH administrators can start an installed unit if they have permission to run `/usr/bin/sudo -n /usr/bin/systemctl --no-ask-password start pbs-controller.service` on PBS.
