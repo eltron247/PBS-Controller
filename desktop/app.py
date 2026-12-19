@@ -524,8 +524,9 @@ def offer_install(settings: dict, password: str | None) -> str:
         if not messagebox.askyesno(
             "Install PBS Controller?",
             f"The controller is missing on {host}. Install and start it now?\n\n"
-            "Setup installs required packages, a service account, the controller and backup units, "
-            "and a limited sudo rule. It pairs this Windows account with the controller.\n\n"
+            "The launcher includes the offline Linux runtime. Setup creates a service account, "
+            "installs the controller and backup units and pairs this Windows account. "
+            "PBS needs no internet access.\n\n"
             "Setup requires the existing TrueNAS backup script and leaves backups idle.",
             parent=root,
         ):

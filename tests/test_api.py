@@ -45,6 +45,7 @@ class APITests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout="")
 
         controller._command = command
+        controller._control = lambda action: controller._command([action])
         self.app = TestClient(create_app(controller=controller, token="S" * 48))
         self.addCleanup(self.app.close)
         self.auth = {"Authorization": "Bearer " + "S" * 48}
@@ -73,15 +74,15 @@ class APITests(unittest.TestCase):
         def fail_stop(argv):
             if "stop" in argv:
                 self.assertEqual(self.controller._last()["status"], "stopping")
-                raise RuntimeError("sudo denied")
+                raise RuntimeError("control denied")
             return original(argv)
 
         self.controller._command = fail_stop
         response = self.app.post("/api/stop", headers=self.auth, json={"confirm": True})
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json()["detail"], "sudo denied")
+        self.assertEqual(response.json()["detail"], "control denied")
         self.assertEqual(self.controller._last()["status"], "running")
-        self.assertIn("sudo denied", self.controller._last()["message"])
+        self.assertIn("control denied", self.controller._last()["message"])
 
     def test_lifespan_reconciles_without_client_polling_and_stops_worker(self):
         engine = Mock(spec=Controller)

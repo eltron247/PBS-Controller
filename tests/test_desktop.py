@@ -12,6 +12,14 @@ with patch.dict(sys.modules, {"webview": Mock()}):
 
 
 class DesktopTests(unittest.TestCase):
+    def test_root_install_does_not_need_package_tools_or_sudo(self):
+        command = desktop.install_command(b"bundle", root=True)
+        script = (Path(__file__).resolve().parents[1] / "deploy" / "install-pbs.sh").read_text()
+        for dependency in ("sudo", "apt-get", "pip ", "python3", "curl ", "wget "):
+            self.assertNotIn(dependency, command + script)
+        self.assertIn("server/pbs-api", script)
+        self.assertIn("--first-install", command)
+
     def test_stderr_is_drained_past_pipe_capacity_and_bounded(self):
         proc = subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stderr.write('x' * 300000 + 'TAIL'); sys.stderr.flush()"],

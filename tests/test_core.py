@@ -63,7 +63,7 @@ class ControllerTests(unittest.TestCase):
                     self.invocation_started = self.now + 0.25
             if "stop" in argv:
                 self.assertEqual(self.controller._last()["status"], "stopping")
-                self.assertEqual(argv, ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", "--no-block", self.controller.unit])
+                self.assertEqual(argv, ["stop"])
                 if self.stop_error:
                     raise RuntimeError(self.stop_error)
                 self.active = "inactive"
@@ -76,6 +76,7 @@ class ControllerTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout="")
 
         self.controller._command = command
+        self.controller._control = lambda action: self.controller._command([action])
 
     @staticmethod
     def stamp(ts):
@@ -92,6 +93,13 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.status()["run"]["status"], "completed")
         self.assertEqual(self.controller.history()[0]["exit_code"], 0)
 
+    def test_control_rejects_other_units_and_actions_before_connecting(self):
+        with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+            Controller._control(self.controller, "restart")
+        self.controller.unit = "different.service"
+        with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+            Controller._control(self.controller, "start")
+
     def test_stop_marks_interrupted(self):
         self.controller.start()
         self.controller.status()
@@ -103,12 +111,12 @@ class ControllerTests(unittest.TestCase):
 
     def test_stop_command_failure_restores_running_and_surfaces_error(self):
         self.controller.start()
-        self.stop_error = "sudo denied"
-        with self.assertRaisesRegex(RuntimeError, "sudo denied"):
+        self.stop_error = "control denied"
+        with self.assertRaisesRegex(RuntimeError, "control denied"):
             self.controller.stop()
         run = self.controller.status()["run"]
         self.assertEqual(run["status"], "running")
-        self.assertIn("Stop request failed: sudo denied", run["message"])
+        self.assertIn("Stop request failed: control denied", run["message"])
         self.assertIsNone(run["finished_at"])
 
     def test_stop_preserves_exit_that_already_happened(self):
